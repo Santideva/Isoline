@@ -10,6 +10,7 @@ import { stateStore }   from "./state/stateStore.js";
 import { logger }       from "./utils/logger.js";
 import { saveScene }    from "./persistence.js";
 import { NodeCanvas }   from "./ui/NodeCanvas.js";
+import * as surfaceMaskModule from "./utils/surfaceMask.js";
 
 // ── Error monitoring (production only) ────────────────────────────────────
 // Captures uncaught exceptions and unhandled promise rejections from real
@@ -101,6 +102,7 @@ sceneManager.start();
 // ── 10. Debug exposure ────────────────────────────────────────────────────────
 window._sceneManager = sceneManager;
 window._stateStore   = stateStore;
+window._surfaceMask  = surfaceMaskModule;
 
 // ── 11. Node canvas ────────────────────────────────────────────────────────────
 // The overlay is transparent and does not block the 3D viewport.

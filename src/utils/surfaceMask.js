@@ -39,19 +39,16 @@ import { buildTangentFrameFromNormal } from './differentialGeometry.js';
 export function createEmptyMask() {
   return {
     enabled: false,
-    mode: 'euclidean',        // 'euclidean' | 'geodesic' | 'curvatureFlood'
+    mode: 'euclidean',
     falloffRadius: 0.4,
     normalThreshold: -1,
-    curvatureThreshold: 0.15,  // used by curvatureFlood bake only
-    samples: [],                // [{x,y,z,nx,ny,nz,w}] — baked, see header
-    // Indices into `samples` where a NEW, separate committed stroke
-    // begins. The first stroke always starts at index 0 and needs no
-    // entry here. Only meaningful for 'euclidean'/'geodesic' (paint)
-    // modes — 'curvatureFlood' samples are an unordered area with no
-    // path structure, so this stays empty for that mode. Lets multiple
-    // strokes (e.g. painting separate letters) accumulate in one mask
-    // without a spurious line/segment being evaluated BETWEEN strokes.
+    curvatureThreshold: 0.15,
+    samples: [],
     strokeBreaks: [],
+    // Persisted TRUE arc length per stroke, captured once at full/raw
+    // resolution and never recomputed from (possibly decimated)
+    // `samples` afterward — see arcLengthOfPoints/decimateOrderedPath.
+    strokeLengths: [],
   };
 }
 
@@ -347,12 +344,107 @@ function _evaluateSegmentedMask(samples, pt, radius, nThresh, strokeBreaks = [])
   return Math.max(0, Math.min(envelope * localAverage, 1));
 }
 
-// Hard cap shared by the bake step (surfaceGraph.js) and GLSLEvaluator's
-// fixed-slot unroll — same reasoning as frameField.js's MAX_EMBED_FRAMES:
-// GLSL ES 1.0 has no non-const array indexing, so the baked array must
-// have a compile-time-known maximum size. If this ever changes, change
-// GLSLEvaluator's usage in the same commit.
+// CPU-side / storage decimation ceiling for a mask's baked sample array.
+// CORRECTION to a previous version of this comment: this constant is NOT
+// actually shared with GLSLEvaluator's fixed-slot shader unroll — that
+// unroll has its own, independent, smaller constant (GLSL_MASK_CAP = 24,
+// defined locally in GLSLEvaluator._maskFieldGLSL/_maskDistanceGLSL),
+// which further decimates whatever this cap already produced. Raising
+// MAX_MASK_SAMPLES therefore does NOT change GLSL/Ray March rendering
+// cost or complexity — only CPU-path cost (marching squares/cubes
+// previews, click-picking sphere-tracing, node thumbnails) and saved-scene
+// size, both cheap at typical scale. The GLSL cap has its own hard
+// compile-time-cost reasoning (see MAX_EMBED_FRAMES in frameField.js for
+// the measured precedent — 6→3 frames cut compile time from 7-16s) and
+// should be changed independently, with its own profiling, not here.
 export const MAX_MASK_SAMPLES = 64;
+
+// ── Adaptive mask sample budget ─────────────────────────────────────────
+// See bakeGeodesicMaskForNode (SceneManager.js) for the call site. Replaces
+// a single fixed cap applied regardless of how much was actually painted —
+// a fixed cap is what produced the "earlier strokes get sparser as you
+// paint more" bug: each new stroke's raw points compete with every prior
+// stroke for the SAME unchanging pool, so enough total content eventually
+// starves everything painted earlier, no matter how fair the split. Sizing
+// the budget from real geometric content (arc length) means short strokes
+// stay near full fidelity, and the pool only grows when there is genuinely
+// more to represent — up to MASK_CAP_MAX, a tunable CPU-cost ceiling, not
+// a hard constraint (see MAX_MASK_SAMPLES's comment above).
+export const MASK_CAP_MIN = 12;
+export const MASK_CAP_MAX = 128;
+export const MASK_SAMPLES_PER_UNIT_LENGTH = 18; // tuning knob — eyeball against real strokes
+
+/**
+ * Chord-length sum along an ordered point array — the standard polyline
+ * approximation of arc length. IMPORTANT, per this file's other comments:
+ * only accurate at or near the resolution the stroke was ORIGINALLY
+ * captured at. Calling this on an already-decimated point set
+ * underestimates true length (straight chords between sparse points cut
+ * corners) — this is exactly why decimateOrderedPath below takes a
+ * `strokeLengths` parameter instead of relying on this function alone to
+ * re-derive length from whatever points currently happen to survive.
+ */
+export function arcLengthOfPoints(points) {
+  let len = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    len += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+  }
+  return len;
+}
+
+export function computeTotalArcLength(samples, strokeBreaks = [], strokeLengths = null) {
+  // Prefer summing PERSISTED per-stroke lengths — see arcLengthOfPoints'
+  // comment for why recomputing via chord-sum on `samples` (which may
+  // already be decimated) systematically underestimates real content.
+  // Falls back to the old chord-sum-across-everything behavior only when
+  // no persisted lengths exist (masks saved before this field existed).
+  if (Array.isArray(strokeLengths) && strokeLengths.length > 0) {
+    const sum = strokeLengths.reduce((a, b) => a + (isFinite(b) ? b : 0), 0);
+    if (sum > 1e-6) return sum;
+  }
+  if (!Array.isArray(samples) || samples.length < 2) return 0;
+  const breakSet = new Set(strokeBreaks || []);
+  let len = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if (breakSet.has(i)) continue;
+    const a = samples[i - 1], b = samples[i];
+    len += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+  }
+  return len;
+}
+
+/**
+ * Adaptive replacement for a flat sample cap. Grows with real painted
+ * content, plus a small flat allowance per distinct stroke so short dabs
+ * still read cleanly, clamped to [MASK_CAP_MIN, MASK_CAP_MAX].
+ */
+export function computeAdaptiveMaskCap(totalArcLength, strokeCount = 1) {
+  const safeStrokeCount = Math.max(1, strokeCount);
+  if (!isFinite(totalArcLength) || totalArcLength <= 1e-6) {
+    // Degenerate case: pure single-point dabs have no arc length to size
+    // a budget from — give each its own point rather than collapsing them.
+    return Math.max(MASK_CAP_MIN, Math.min(MASK_CAP_MAX, safeStrokeCount));
+  }
+  const target = Math.round(totalArcLength * MASK_SAMPLES_PER_UNIT_LENGTH) + safeStrokeCount * 2;
+  return Math.max(MASK_CAP_MIN, Math.min(MASK_CAP_MAX, target));
+}
+
+// Standalone from computeAdaptiveMaskCap above (CPU array's own clamp) —
+// this is the RAW, unclamped ideal sample count for a given amount of
+// painted content. It's the density formula GLSLEvaluator's tier
+// resolver (_resolveMaskGlslTier) clamps into its OWN, much smaller,
+// GLSL-compile-cost-bound tier list (see GLSLEvaluator.js's
+// GLSL_MASK_TIERS) instead of this file's [MASK_CAP_MIN, MASK_CAP_MAX]
+// range. One shared formula, two different clamps for two genuinely
+// different cost models — CPU array size vs. GLSL shader compile cost.
+export function estimateDesiredMaskSampleCount(totalArcLength, strokeCount = 1) {
+  const safeStrokeCount = Math.max(1, strokeCount);
+  if (!isFinite(totalArcLength) || totalArcLength <= 1e-6) {
+    return safeStrokeCount;
+  }
+  return Math.round(totalArcLength * MASK_SAMPLES_PER_UNIT_LENGTH) + safeStrokeCount * 2;
+}
 
 /**
  * Decimate a baked sample array down to MAX_MASK_SAMPLES via even striding
@@ -413,26 +505,134 @@ export function decimateSamples(samples, cap = MAX_MASK_SAMPLES) {
  *
  * @returns {{ samples: Array, strokeBreaks: number[] }}
  */
-export function decimateOrderedPath(samples, strokeBreaks, cap = MAX_MASK_SAMPLES) {
-  if (!Array.isArray(samples) || samples.length <= cap) {
-    return { samples: samples || [], strokeBreaks: strokeBreaks || [] };
+/**
+ * Apportion `cap` points across strokes proportional to `weights`
+ * (arc length, or point count as a degenerate fallback) via the
+ * largest-remainder method. Unlike rounding each stroke's share
+ * independently — which can overshoot the cap when several strokes round
+ * up simultaneously — this guarantees the returned counts sum to AT MOST
+ * cap, never exceed a stroke's own available point count, and give every
+ * non-empty stroke at least 1 point whenever cap allows it. Any capacity
+ * freed by a stroke shorter than its ideal share is redistributed to the
+ * remaining strokes, iterating until stable.
+ */
+function apportionStrokeCounts(weights, lengths, cap) {
+  const n = weights.length;
+  const alloc = new Array(n).fill(0);
+  const finalized = new Array(n).fill(false);
+  let remainingCap = cap;
+
+  for (let pass = 0; pass <= n; pass++) {
+    const active = [];
+    for (let i = 0; i < n; i++) if (!finalized[i] && lengths[i] > 0) active.push(i);
+    if (active.length === 0) break;
+
+    const activeWeightSum = active.reduce((s, i) => s + weights[i], 0);
+    const ideal = active.map(i =>
+      activeWeightSum > 1e-9 ? (weights[i] / activeWeightSum) * remainingCap : remainingCap / active.length
+    );
+    const floors = ideal.map(v => Math.max(1, Math.floor(v)));
+    const used = floors.reduce((a, b) => a + b, 0);
+    let leftover = Math.max(0, remainingCap - used);
+
+    const remainders = ideal.map(v => v - Math.floor(v));
+    const order = active.map((_, k) => k).sort((x, y) => remainders[y] - remainders[x]);
+    const provisional = [...floors];
+    let k = 0;
+    while (leftover > 0 && order.length > 0) {
+      provisional[order[k % order.length]]++;
+      leftover--;
+      k++;
+    }
+
+    let anyFinalizedThisPass = false;
+    active.forEach((i, idx) => {
+      if (provisional[idx] >= lengths[i]) {
+        alloc[i] = lengths[i];
+        finalized[i] = true;
+        remainingCap -= lengths[i];
+        anyFinalizedThisPass = true;
+      }
+    });
+
+    if (!anyFinalizedThisPass) {
+      active.forEach((i, idx) => { alloc[i] = Math.min(provisional[idx], lengths[i]); });
+      break;
+    }
   }
 
+  // Degenerate-case safety net: more concurrent strokes than the cap can
+  // give even 1 point each. Trim from the currently-largest allocations
+  // until the total fits exactly, never below 1.
+  let total = alloc.reduce((a, b) => a + b, 0);
+  while (total > cap) {
+    let maxIdx = -1, maxVal = 1;
+    for (let i = 0; i < n; i++) if (alloc[i] > maxVal) { maxVal = alloc[i]; maxIdx = i; }
+    if (maxIdx === -1) break;
+    alloc[maxIdx]--;
+    total--;
+  }
+
+  return alloc;
+}
+
+export function decimateOrderedPath(samples, strokeBreaks, cap = MAX_MASK_SAMPLES, strokeLengths = null) {
   const starts = [0, ...(strokeBreaks || [])].sort((a, b) => a - b);
-  const strokes = starts.map((s, i) => {
+
+  if (!Array.isArray(samples) || samples.length <= cap) {
+    // Even when no decimation runs, return strokeLengths aligned to the
+    // current strokes, so callers can persist it unconditionally rather
+    // than special-casing "did decimation actually happen".
+    if (Array.isArray(strokeLengths) && strokeLengths.length === starts.length) {
+      return { samples: samples || [], strokeBreaks: strokeBreaks || [], strokeLengths: [...strokeLengths] };
+    }
+    const strokes0 = starts.map((s, i) => {
+      const e = i + 1 < starts.length ? starts[i + 1] : (samples ? samples.length : 0);
+      return (samples || []).slice(s, e);
+    });
+    return { samples: samples || [], strokeBreaks: strokeBreaks || [], strokeLengths: strokes0.map(arcLengthOfPoints) };
+  }
+
+  const strokesRaw = starts.map((s, i) => {
     const e = i + 1 < starts.length ? starts[i + 1] : samples.length;
     return samples.slice(s, e);
   });
+  // Persisted lengths aligned to strokesRaw's ORIGINAL indices, before
+  // dropping empty strokes, so persisted[i] still matches strokesRaw[i].
+  const persistedRaw = strokesRaw.map((_, i) =>
+    (strokeLengths && strokeLengths[i] !== undefined) ? strokeLengths[i] : null
+  );
+  const nonEmpty = strokesRaw
+    .map((stroke, i) => ({ stroke, persisted: persistedRaw[i] }))
+    .filter(p => p.stroke.length > 0);
+  const strokes = nonEmpty.map(p => p.stroke);
 
-  const totalLen = samples.length;
+  // Per-stroke weight. Prefer the PERSISTED true length — captured once
+  // when the stroke was at full/raw resolution — over recomputing it from
+  // whatever points currently survive. See arcLengthOfPoints' comment for
+  // why recomputing on an already-decimated stroke was the actual,
+  // compounding root cause of strokes thinning further with every
+  // additional stroke painted: each bake compared an accurately-measured
+  // NEW stroke against an increasingly UNDERESTIMATED measurement of
+  // every OLDER, already-decimated one. Falls back to a fresh chord-sum
+  // only when no persisted value exists (masks saved before this fix).
+  const lengths = strokes.map((stroke, i) => {
+    const p = nonEmpty[i].persisted;
+    return (p != null && isFinite(p) && p > 0) ? p : arcLengthOfPoints(stroke);
+  });
+  const totalArcLength = lengths.reduce((a, b) => a + b, 0);
+  const weights = totalArcLength > 1e-6 ? lengths : strokes.map(s => s.length);
+
+  const keeps = apportionStrokeCounts(weights, strokes.map(s => s.length), cap);
+
   const outSamples = [];
   const outBreaks = [];
+  const outStrokeLengths = [];
 
-  strokes.forEach(stroke => {
-    if (stroke.length === 0) return;
-    const share = Math.max(1, Math.round((stroke.length / totalLen) * cap));
-    const keep = Math.min(share, stroke.length);
+  strokes.forEach((stroke, strokeIdx) => {
+    const keep = keeps[strokeIdx];
     if (outSamples.length > 0) outBreaks.push(outSamples.length);
+    outStrokeLengths.push(lengths[strokeIdx]);
 
     if (keep >= stroke.length) {
       outSamples.push(...stroke);
@@ -447,7 +647,7 @@ export function decimateOrderedPath(samples, strokeBreaks, cap = MAX_MASK_SAMPLE
     }
   });
 
-  return { samples: outSamples, strokeBreaks: outBreaks };
+  return { samples: outSamples, strokeBreaks: outBreaks, strokeLengths: outStrokeLengths };
 }
 
 /**

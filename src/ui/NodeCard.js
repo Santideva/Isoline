@@ -62,7 +62,7 @@ export class NodeCard {
    * @param {Function} onPortMouseUp   (nodeId, portName, dir) → void
    * @param {Function} onDragEnd       (nodeId, x, y) → void
    */
-  constructor(node, nodeGraph, onParamChange, onPortMouseDown, onPortMouseUp, onDragEnd, onRequestPreview, undoManager = null, onTransformChange = null, onTransformSectionToggle = null, onAnchorPick = null, onAutoFitMorph = null, onAutoFitEmbedGuest = null, onPaintBrushToggle = null, onPaintFloodToggle = null, onClearMask = null, onMaskParamChange = null) {
+  constructor(node, nodeGraph, onParamChange, onPortMouseDown, onPortMouseUp, onDragEnd, onRequestPreview, undoManager = null, onTransformChange = null, onTransformSectionToggle = null, onAnchorPick = null, onAutoFitMorph = null, onAutoFitEmbedGuest = null, onPaintBrushToggle = null, onPaintFloodToggle = null, onClearMask = null, onMaskParamChange = null, onFreezeToggle = null) {
     this.node              = node;
     this.nodeGraph         = nodeGraph;
     this.onParamChange     = onParamChange;
@@ -90,6 +90,10 @@ export class NodeCard {
     this.onPaintFloodToggle = onPaintFloodToggle || null;
     this.onClearMask        = onClearMask || null;
     this.onMaskParamChange  = onMaskParamChange || null;
+    // Toggles Freeze/Explore for Vary-created nodes (sinusoidalMapper,
+    // morphBlend, noiseDisplaceNode) — see _buildSpecialActions and
+    // NodeCanvas._toggleFreezeVaryNode.
+    this.onFreezeToggle     = onFreezeToggle || null;
     // Fired with (nodeId, isOpen) whenever the Transform section itself is
     // expanded/collapsed — distinct from card selection. This is the actual
     // "user wants to see/edit placement" signal; selecting a card to drag
@@ -295,6 +299,26 @@ export class NodeCard {
       return btn;
     };
 
+    // ── Freeze / Explore — STOPGAP UI ───────────────────────────────────
+    // A temporary control living directly on the card, for the three
+    // Vary-created node types, until the proper Explore/Freeze interaction
+    // (per-node scrub slider, camera attention on freeze) is built as part
+    // of the sidebar/presentation work. See NodeCanvas._toggleFreezeVaryNode
+    // for what Freeze/Explore actually do.
+    const VARY_ANIMATABLE_TYPES = new Set(['sinusoidalMapper', 'morphBlend', 'noiseDisplaceNode']);
+    const _buildFreezeButton = () => {
+      if (!this.onFreezeToggle) return null;
+      if (!VARY_ANIMATABLE_TYPES.has(this.node.type)) return null;
+      const isAnimated = this.node.params.animated === 'yes';
+      return _actionBtn(
+        isAnimated ? '❄ Freeze' : '▶ Explore',
+        isAnimated
+          ? 'Stop varying and lock in exactly what you see right now — fully reversible via "Explore" below. This is a temporary control; a richer Explore/Freeze interaction is planned for a later phase.'
+          : 'Start varying this shape again, continuing from where it was frozen.',
+        () => this.onFreezeToggle(this.node.id)
+      );
+    };
+
     if (this.node.type === 'embedNode' && (this.onAnchorPick || this.onAutoFitEmbedGuest)) {
       const container = document.createElement('div');
 
@@ -360,14 +384,28 @@ export class NodeCard {
       return container;
     }
 
-    if (this.node.type === 'morphBlend' && this.onAutoFitMorph) {
+    if (this.node.type === 'morphBlend') {
       const wrap = document.createElement('div');
       wrap.style.cssText = 'padding: 6px 10px 0;';
-      wrap.appendChild(_actionBtn(
-        '⨯ Auto-Fit Shapes',
-        'Automatically scale and center both source shapes so the morph looks balanced.',
-        () => this.onAutoFitMorph(this.node.id)
-      ));
+      if (this.onAutoFitMorph) {
+        wrap.appendChild(_actionBtn(
+          '⨯ Auto-Fit Shapes',
+          'Automatically scale and center both source shapes so the morph looks balanced.',
+          () => this.onAutoFitMorph(this.node.id)
+        ));
+      }
+      const freezeBtn = _buildFreezeButton();
+      if (freezeBtn) wrap.appendChild(freezeBtn);
+      if (wrap.children.length === 0) return null;
+      return wrap;
+    }
+
+    if (this.node.type === 'sinusoidalMapper' || this.node.type === 'noiseDisplaceNode') {
+      const freezeBtn = _buildFreezeButton();
+      if (!freezeBtn) return null;
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'padding: 6px 10px 0;';
+      wrap.appendChild(freezeBtn);
       return wrap;
     }
 

@@ -25,6 +25,7 @@ import {
   isInvertible,
 } from '../utils/affine.js';
 import { buildAdaptiveFrameField, evaluateBlendedFrame, defaultFrameBandwidth } from '../utils/frameField.js';
+import { RegionRegistry } from './RegionRegistry.js';
 import { applyInverseTransform3D, applyForwardTransform3D, isIdentityTransform } from '../utils/transform3D.js';
 import { evaluateMaskAt, evaluateMaskDistance, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius } from '../utils/surfaceMask.js';
 import { ComplexShape2D } from '../Geometry/ComplexShape2d.js';
@@ -102,6 +103,16 @@ export class NodeEvaluator {
     this.graph   = graph;
     this._cache  = new Map();   // nodeId → evaluated output
     this._time   = 0;
+    // Per-evaluator-instance region cache for embedNode frame fields — see
+    // _computeEmbedFrameField below. Kept INDEPENDENT from GLSLEvaluator's
+    // own RegionRegistry instance rather than shared: CPU and GPU
+    // evaluators are separate objects with separate lifecycles (several
+    // call sites create throwaway `new NodeEvaluator(graph)` instances for
+    // one-off queries), and sharing region identity ACROSS evaluator
+    // instances is real future work, deliberately not bundled into this
+    // pass.
+    this._regionRegistry = new RegionRegistry();
+    this._embedRegionIds = new Map(); // cacheKey (embedNode id) → regionId
   }
 
   setTime(t) {
@@ -537,13 +548,22 @@ export class NodeEvaluator {
         const sdfA = this._resolveSDF(node, 'sdfA');
         const sdfB = this._resolveSDF(node, 'sdfB');
         if (!sdfA || !sdfB) return { result: () => Infinity };
-        const { animated, speed, maskFrom } = node.params;
+        const { animated, speed, maskFrom, morphPhaseOffset } = node.params;
         let t = node.params.t ?? 0.5;
         if (animated === 'yes') {
           // Oscillate smoothly between 0 and 1, ignoring the manual slider
           // while animating — same convention as noiseDisplaceNode's
           // 'animated' flag overriding its static behavior.
-          t = (Math.sin(this._time * (speed ?? 0.8)) + 1) / 2;
+          //
+          // morphPhaseOffset is added to the raw angle BEFORE sin(), not to
+          // t itself — set by NodeCanvas._toggleFreezeVaryNode's Explore
+          // branch so that the FIRST frame after resuming reproduces the
+          // exact frozen t, then continues oscillating naturally from
+          // there, instead of jumping to whatever sin(time*speed) alone
+          // would currently read. Undefined (fresh/never-frozen nodes)
+          // treated as 0 — reproduces the original formula unchanged.
+          const angle = this._time * (speed ?? 0.8) + (morphPhaseOffset ?? 0);
+          t = (Math.sin(angle) + 1) / 2;
         }
         const gateMask = maskFrom === 'sdfB' ? this._resolveMaskForPort(node, 'sdfB')
                         : maskFrom === 'sdfA' ? this._resolveMaskForPort(node, 'sdfA')
@@ -664,14 +684,15 @@ export class NodeEvaluator {
             ? rawFrames.map(f => _transformFrameToHostParentSpace(f, hostTransform))
             : rawFrames;
         } else {
-          try {
-            frames = buildAdaptiveFrameField(hostSDF, rawAnchor, regionSize ?? 1.0);
-          } catch (e) {
-            frames = [{
-              c0: rawAnchor, T: {x:1,y:0,z:0}, B: {x:0,y:0,z:1}, N: {x:0,y:1,z:0},
-              Sxx: 0, Sxy: 0, Syy: 0,
-            }];
-          }
+          // Region-cached — see _computeEmbedFrameField. Previously this
+          // called buildAdaptiveFrameField fresh on every evaluation of
+          // this embedNode, with NO memoization at all (unlike
+          // GLSLEvaluator's now-region-backed cache), even though the vast
+          // majority of evaluator.invalidate() calls that trigger a
+          // rebuild have nothing to do with this embed's own anchor/host.
+          frames = this._computeEmbedFrameField(
+            hostEdgeForTiling.fromNode, hostSDF, rawAnchor, regionSize ?? 1.0, node.id
+          );
         }
 
         let rs;
@@ -1150,7 +1171,7 @@ export class NodeEvaluator {
       case 'noiseDisplaceNode': {
         const baseSDF  = this._resolveSDF(node, 'sdf');
         if (!baseSDF) return { result: () => Infinity };
-        const { amplitude, frequency, animated, speed, useMaskFromInput } = node.params;
+        const { amplitude, frequency, animated, speed, useMaskFromInput, frozenOffset, resumedAtTime } = node.params;
         const amp  = amplitude ?? 0.3;
         const freq = frequency ?? 3.0;
         // Simple hash-based noise — no dependency, pure math
@@ -1190,7 +1211,19 @@ export class NodeEvaluator {
 
         return {
           result: (pt, cs = [], t = 0) => {
-            const timeOffset = animated === 'yes' ? t * (speed ?? 0.4) : 0;
+            // frozenOffset is ALWAYS added — this is what makes Freeze
+            // exact and Explore-again continuous (see NodeCanvas.js's
+            // _toggleFreezeVaryNode). When animated, the live term is
+            // (t - resumedAtTime)*speed, NOT t*speed — subtracting the
+            // absolute time Explore was clicked at means the live term is
+            // exactly zero on the resuming frame and grows from there, a
+            // true continuation rather than a jump to whatever the
+            // absolute clock happens to read. resumedAtTime is undefined
+            // for nodes that were never frozen/resumed (fresh nodes, or
+            // scenes saved before this feature), where ?? 0 correctly
+            // reproduces the original t*speed formula unchanged.
+            const elapsed = t - (resumedAtTime ?? 0);
+            const timeOffset = (frozenOffset ?? 0) + (animated === 'yes' ? elapsed * (speed ?? 0.4) : 0);
             const n = noise3(
               pt.x * freq + timeOffset,
               pt.y * freq,
@@ -1304,6 +1337,53 @@ export class NodeEvaluator {
 
     const result = this.evaluate(edge.fromNode);
     return result?.mapper || null;
+  }
+
+  /**
+   * Fetch (creating on first use) the SurfaceRegion backing one embedNode's
+   * frame field — mirrors GLSLEvaluator's identical helper. See that
+   * method's own comment for why CPU and GPU evaluators keep independent
+   * RegionRegistry instances rather than sharing one, for now.
+   */
+  _getOrCreateEmbedRegion(hostNodeId, cacheKey) {
+    const existingId = this._embedRegionIds.get(cacheKey);
+    if (existingId != null && this._regionRegistry.getRegion(existingId)) {
+      return existingId;
+    }
+    const region = this._regionRegistry.create(hostNodeId, 'embedAnchor', null);
+    this._embedRegionIds.set(cacheKey, region.id);
+    return region.id;
+  }
+
+  /**
+   * CPU-path counterpart to GLSLEvaluator._computeEmbedFrameField. Unlike
+   * that method, hostSDF is already resolved by the caller (the embedNode
+   * case above, via _resolveSDF), so no throwaway sub-evaluator is needed
+   * just to obtain it — this method only wraps buildAdaptiveFrameField in
+   * the same definition/dependency/derived caching RegionRegistry gives
+   * every consumer.
+   */
+  _computeEmbedFrameField(hostNodeId, hostSDF, anchor, regionSize, cacheKey) {
+    const hostNode = this.graph.nodes.get(hostNodeId);
+    const regionId = this._getOrCreateEmbedRegion(hostNodeId, cacheKey);
+    const region = this._regionRegistry.getRegion(regionId);
+
+    region.setDefinition({ anchor, regionSize });
+
+    const dependencySnapshot = {
+      hostParams: hostNode?.params, hostTransform: hostNode?.transform,
+    };
+
+    return this._regionRegistry.getOrCompute(regionId, 'frameField', dependencySnapshot, () => {
+      try {
+        return buildAdaptiveFrameField(hostSDF, anchor, regionSize);
+      } catch (e) {
+        return [{
+          c0: anchor, T: {x:1,y:0,z:0}, B: {x:0,y:0,z:1}, N: {x:0,y:1,z:0},
+          Sxx: 0, Sxy: 0, Syy: 0,
+        }];
+      }
+    });
   }
 
   /**

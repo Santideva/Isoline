@@ -35,10 +35,17 @@
 // (always has a decimal point, non-finite values become 1e10).
 // ─────────────────────────────────────────────────────────────────────────────
 import { isIdentityTransform, applyForwardTransform3D } from '../utils/transform3D.js';
-import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius } from '../utils/surfaceMask.js';
+import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius, computeTotalArcLength, estimateDesiredMaskSampleCount } from '../utils/surfaceMask.js';
 import { NodeEvaluator } from '../graph/NodeEvaluator.js';
 import { buildAdaptiveFrameField, evaluateBlendedFrame, defaultFrameBandwidth } from '../utils/frameField.js';
+import { RegionRegistry } from '../graph/RegionRegistry.js';
 
+
+// Fixed-slot GLSL array sizes a mask can be baked into. Tiered rather
+// than a single constant so the shader only recompiles when crossing a
+// tier boundary at a deliberate commit (stroke release / flood click),
+// never mid-drag — see _resolveMaskGlslTier below.
+const GLSL_MASK_TIERS = [8, 16, 24, 32, 48, 64];
 
 function _forwardRotateDirectionGLSL(dir, t) {
   const rx = t.rotateX ?? 0, ry = t.rotateY ?? 0, rz = t.rotateZ ?? 0;
@@ -106,12 +113,26 @@ export class GLSLEvaluator {
     this.vecUniforms = new Map(); // name → { data: Float32Array, size: 3|1 }
     this.intUniforms  = new Map(); // name → integer value
     this._time    = 0;
-    // Persists ACROSS generate() calls (unlike _maskFnCache/_maskFnDecls,
-    // which are correctly per-call) — the whole point is to avoid
+        // Persists ACROSS generate() calls — the whole point is to avoid
     // rebuilding embedNode's expensive frame field every animation frame
-    // when nothing relevant has changed. Keyed by embedNode id, not host
-    // id, so two embeds sharing one host never thrash each other's entry.
-    this._embedFrameCache = new Map();
+    // when nothing relevant has changed. Now backed by RegionRegistry
+    // (src/graph/RegionRegistry.js) instead of a raw Map, as the first
+    // real consumer proving that abstraction against production code.
+    //
+    // SCOPE NOTE — deliberately UNCHANGED behavior in this pass: regions
+    // are still looked up per embedNode id via _embedRegionIds below,
+    // exactly mirroring the old Map's keying. Two embedNodes sharing one
+    // host still do NOT share a cache entry yet, even though they could
+    // in principle if their anchor/regionSize/host-state all match —
+    // that cross-embed sharing is a genuine behavior change, deliberately
+    // deferred to its own separate step rather than bundled in here.
+    this._regionRegistry = new RegionRegistry();
+    this._embedRegionIds = new Map(); // cacheKey (embedNode id) → regionId
+    // Persists ACROSS generate() calls, same reasoning — keyed by HOST
+    // node id (the mask lives on the host, not on any one consumer of
+    // it). See _resolveMaskGlslTier: only grows at a paint commit, never
+    // mid-drag, so live dragging never forces an array-size recompile.
+    this._maskTierCache = new Map();
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
@@ -981,6 +1002,29 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
    *   painted content — callers must treat null as "mask value is always
    *   0" and skip calling this a second time for the same node/call.
    */
+  /**
+   * Choose the GLSL fixed-slot array size for a node's baked mask. During
+   * a LIVE drag ('euclidean' mode), returns whatever tier is already
+   * cached for the node (or the smallest tier, before any commit has
+   * happened) — the array size must never change mid-gesture, or every
+   * mousemove would force a real shader recompile. Only once a stroke or
+   * flood actually COMMITS (mode becomes 'geodesic' or 'curvatureFlood')
+   * does this recompute and possibly grow the tier.
+   */
+  _resolveMaskGlslTier(node) {
+    if (node.mask?.mode === 'euclidean') {
+      return this._maskTierCache.get(node.id) ?? GLSL_MASK_TIERS[0];
+    }
+    const desired = estimateDesiredMaskSampleCount(
+      computeTotalArcLength(node.mask.samples, node.mask.strokeBreaks, node.mask.strokeLengths),
+      (node.mask.strokeBreaks?.length ?? 0) + 1
+    );
+    const maxTier = GLSL_MASK_TIERS[GLSL_MASK_TIERS.length - 1];
+    const tier = GLSL_MASK_TIERS.find(t => t >= desired) ?? maxTier;
+    this._maskTierCache.set(node.id, tier);
+    return tier;
+  }
+
   _maskFieldGLSL(node) {
     if (!maskHasContent(node?.mask)) {
       return null;
@@ -990,7 +1034,7 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
     const fn = `mask_${node.id}`;
     this._maskFnCache.set(node.id, fn);
 
-    const GLSL_MASK_CAP = 24;
+    const GLSL_MASK_CAP = this._resolveMaskGlslTier(node);
     // Paint modes ('euclidean'/'geodesic') are an ORDERED PATH and need
     // order-preserving decimation; 'curvatureFlood' is an unordered
     // cloud and uses farthest-point decimation as before. Mixing these
@@ -1000,7 +1044,7 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
 
     let samples, strokeBreaksDecimated;
     if (isPath) {
-      const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP);
+      const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP, node.mask.strokeLengths);
       samples = decimated.samples;
       strokeBreaksDecimated = decimated.strokeBreaks;
     } else {
@@ -1186,8 +1230,8 @@ float ${fn}(vec3 p) {
     const fn = `maskDist_${node.id}`;
     this._maskDistFnCache.set(node.id, fn);
 
-    const GLSL_MASK_CAP = 24;
-    const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP);
+    const GLSL_MASK_CAP = this._resolveMaskGlslTier(node);
+    const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP, node.mask.strokeLengths);
     const samples = decimated.samples;
     const strokeBreaksDecimated = decimated.strokeBreaks;
 
@@ -1309,29 +1353,62 @@ float ${fn}(vec3 p) {
    * in this SAME frame's (tangent,bitangent) basis, so they are guaranteed
    * aligned with the T0/B0 this function also returns, by construction.
    */
+  /**
+   * Fetch (creating on first use) the SurfaceRegion backing one embedNode's
+   * frame field. cacheKey is the embedNode's own id — see this method's
+   * caller and the constructor's SCOPE NOTE for why region identity is
+   * still 1:1 with embedNode id in this pass, not yet shared across
+   * embeds on the same host.
+   */
+  _getOrCreateEmbedRegion(hostNodeId, cacheKey) {
+    const existingId = this._embedRegionIds.get(cacheKey);
+    if (existingId != null && this._regionRegistry.getRegion(existingId)) {
+      return existingId;
+    }
+    const region = this._regionRegistry.create(hostNodeId, 'embedAnchor', null);
+    this._embedRegionIds.set(cacheKey, region.id);
+    return region.id;
+  }
+
   _computeEmbedFrameField(hostNodeId, anchor, regionSize, cacheKey) {
     const hostNode = this.graph.nodes.get(hostNodeId);
-    const fingerprint = JSON.stringify({
-      hostNodeId, anchor, regionSize,
-      hostParams: hostNode?.params, hostTransform: hostNode?.transform,
-    });
-    const cached = this._embedFrameCache.get(cacheKey);
-    if (cached && cached.fingerprint === fingerprint) {
-      return { frames: cached.frames, bandwidth: cached.bandwidth };
-    }
+    const regionId = this._getOrCreateEmbedRegion(hostNodeId, cacheKey);
+    const region = this._regionRegistry.getRegion(regionId);
 
-    const fallbackFrames = [{
-      c0: anchor, T: {x:1,y:0,z:0}, B: {x:0,y:0,z:1}, N: {x:0,y:1,z:0},
-      Sxx: 0, Sxy: 0, Syy: 0,
-    }];
-    let out;
-    try {
-      const tempEval = new NodeEvaluator(this.graph);
-      const hostResult = tempEval.evaluate(hostNodeId);
-      const hostFn = hostResult?.sdf || hostResult?.result;
-      if (typeof hostFn !== 'function') {
-        out = { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
-      } else {
+    // DEFINITION — "what region is this?" — anchor/regionSize define the
+    // region itself, independent of the host's current geometry.
+    // setDefinition is idempotent (see RegionRegistry.js) — calling it
+    // every generate() pass with unchanged values is cheap and does not
+    // clear the cache.
+    region.setDefinition({ anchor, regionSize });
+
+    // DEPENDENCIES — "what does it depend upon?" — the host's own
+    // geometry state. KNOWN LIMITATION, carried over unchanged from the
+    // previous Map-based version: this covers the host node's OWN
+    // params/transform, not further-upstream nodes feeding it. If the
+    // host is itself fed by another node (e.g. noiseDisplace over a
+    // sphere) and you edit the upstream sphere without touching the host
+    // or the embed's own anchor/regionSize, this cache can go briefly
+    // stale. Acceptable for now; a full fix needs a graph-wide dirty
+    // counter, unrelated to this migration.
+    const dependencySnapshot = {
+      hostParams: hostNode?.params, hostTransform: hostNode?.transform,
+    };
+
+    // DERIVED — "what have we already computed from it?" — the frame
+    // field itself, memoized per-region by RegionRegistry.getOrCompute.
+    return this._regionRegistry.getOrCompute(regionId, 'frameField', dependencySnapshot, () => {
+      const fallbackFrames = [{
+        c0: anchor, T: {x:1,y:0,z:0}, B: {x:0,y:0,z:1}, N: {x:0,y:1,z:0},
+        Sxx: 0, Sxy: 0, Syy: 0,
+      }];
+      try {
+        const tempEval = new NodeEvaluator(this.graph);
+        const hostResult = tempEval.evaluate(hostNodeId);
+        const hostFn = hostResult?.sdf || hostResult?.result;
+        if (typeof hostFn !== 'function') {
+          return { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
+        }
         // No maxFrames cap here — buildAdaptiveFrameField enforces its own
         // default cap internally. Do NOT re-truncate here; that would be a
         // second, independent capping rule risking drift from the CPU path
@@ -1342,21 +1419,11 @@ float ${fn}(vec3 p) {
         } catch (e) {
           frames = fallbackFrames;
         }
-        out = { frames, bandwidth: defaultFrameBandwidth(regionSize, frames.length) };
+        return { frames, bandwidth: defaultFrameBandwidth(regionSize, frames.length) };
+      } catch (e) {
+        return { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
       }
-    } catch (e) {
-      out = { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
-    }
-
-    // KNOWN LIMITATION: the fingerprint covers the host node's OWN
-    // params/transform, not further-upstream nodes feeding it. If the
-    // host is itself fed by another node (e.g. noiseDisplace over a
-    // sphere) and you edit the upstream sphere without touching the host
-    // or the embed's own anchor/regionSize, this cache can go briefly
-    // stale. Acceptable for now; a full fix needs a graph-wide dirty
-    // counter.
-    this._embedFrameCache.set(cacheKey, { fingerprint, ...out });
-    return out;
+    });
   }
 
   /**
@@ -1908,8 +1975,11 @@ float ${fn}(vec2 p) {
 
         const animated = (p.animated ?? 'no') === 'yes';
         const speed = this._f(p.speed ?? 0.8);
-        // Matches the CPU formula exactly: (sin(time*speed)+1)/2 stays in [0,1].
-        const tExpr = animated ? `((sin(uTime * ${speed}) + 1.0) * 0.5)` : this._f(p.t ?? 0.5);
+        const morphPhaseOffset = this._f(p.morphPhaseOffset ?? 0);
+        // Matches the CPU formula exactly: (sin(time*speed + phaseOffset)+1)/2
+        // stays in [0,1]. See NodeEvaluator.js's identical comment for what
+        // morphPhaseOffset is for (Explore-after-Freeze continuity).
+        const tExpr = animated ? `((sin(uTime * ${speed} + ${morphPhaseOffset}) + 1.0) * 0.5)` : this._f(p.t ?? 0.5);
         const callA = dim === 'vec3' ? (aIs3D ? 'p' : 'p.xy') : 'p';
         const callB = dim === 'vec3' ? (bIs3D ? 'p' : 'p.xy') : 'p';
 
@@ -2241,6 +2311,8 @@ float ${fn}(${dim} p) {
         const freq     = this._uniformFloat(node, 'ndFrequency', node.params.frequency ?? 3.0);
         const animated = (node.params.animated ?? 'no') === 'yes';
         const speedVal = this._uniformFloat(node, 'ndSpeed', node.params.speed ?? 0.4);
+                const frozenOffsetVal = this._uniformFloat(node, 'ndFrozenOffset', node.params.frozenOffset ?? 0);
+        const resumedAtVal = this._uniformFloat(node, 'ndResumedAt', node.params.resumedAtTime ?? 0);
 
         const edge     = this.graph.getIncomingEdge(node.id, 'sdf');
         const baseNode = edge ? this.graph.nodes.get(edge.fromNode) : null;
@@ -2252,7 +2324,11 @@ float ${fn}(${dim} p) {
           ? this._maskFieldGLSL(baseNode)
           : null;
 
-        const timeOffset = animated ? ` + uTime * ${speedVal}` : '';
+        // frozenOffsetVal is ALWAYS added; the animated term uses
+        // (uTime - resumedAtVal), NOT raw uTime — mirrors NodeEvaluator.js's
+        // CPU formula exactly (see that file's identical comment). Keeps
+        // Freeze exact and Explore-again a true continuation, not a jump.
+        const timeOffset = ` + ${frozenOffsetVal}` + (animated ? ` + (uTime - ${resumedAtVal}) * ${speedVal}` : '');
 
         if (is3D) {
           const sampleCoord =

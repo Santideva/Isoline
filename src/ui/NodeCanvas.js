@@ -711,7 +711,9 @@ function _isConvexPolygon(vertices) {
                 { value: 'symmetryfold',  label: 'Sym. Fold',         hint: 'Mirrors the shape like a kaleidoscope.' },
                 { value: 'symmetryorbit', label: 'Sym. Orbit',        hint: 'Places several copies of the shape in a circle around a center point.', advanced: true },
                 { value: 'mobius',        label: 'Möbius',            hint: 'An experimental, swirling warp. Results can be surprising — just try values and see.', advanced: true },
-                { value: 'noisedisplace', label: 'Noise Disp.',       hint: 'Adds a bumpy, organic texture to the surface.' },
+                // Reachable directly here for Advanced-tier users, and via
+                // the Basic-tier "Vary" front door for everyone else.
+                { value: 'noisedisplace', label: 'Noise Disp.',       hint: 'Adds a bumpy, organic texture to the surface.', advanced: true },
                 { value: 'twist',         label: 'Twist',             hint: 'Twists the shape like wringing a towel.' },
                 { value: 'bend',          label: 'Bend',              hint: 'Curves the shape, like bending a straw.' },
                 // 'position3d' (Position / Orient) intentionally removed —
@@ -747,7 +749,9 @@ function _isConvexPolygon(vertices) {
                 // sinusoidal/noise-displace/morph), making it the odd one
                 // out among the mapper family for a Basic-tier user.
                 { value: 'polynomialMapper',  label: 'Polynomial',  hint: 'Warps the edge based on distance — can create a bulging or pinched boundary.', advanced: true },
-                { value: 'sinusoidalMapper',  label: 'Sinusoidal',  hint: 'Adds rippling rings inside and outside the edge. Can pulse in and out over time.' },
+                // Reachable directly here for Advanced-tier users, and via
+                // the Basic-tier "Vary" front door ("Wave") for everyone else.
+                { value: 'sinusoidalMapper',  label: 'Sinusoidal',  hint: 'Adds rippling rings inside and outside the edge. Can pulse in and out over time.', advanced: true },
                 { value: 'exponentialMapper', label: 'Exponential', hint: 'Stretches the falloff unevenly — sharp near the edge, soft further out.', advanced: true },
                 { value: 'logarithmicMapper', label: 'Logarithmic', hint: 'Compresses the falloff unevenly — soft near the edge, sharp further out.', advanced: true },
                 { value: 'powerMapper',       label: 'Power',        hint: 'Reshapes the falloff curve — try different strengths for different effects.', advanced: true },
@@ -755,7 +759,25 @@ function _isConvexPolygon(vertices) {
             (v) => _dispatchAdd(v, { value: v })
         );
         _mapperDropdown.el.title = 'Add a mapper, then drag-connect it into a shape\'s "mapper" input to reshape its edge.';
+        // Tier gate: EVERY entry in this dropdown is now advanced:true
+        // (polynomialMapper gated per B2, sinusoidalMapper demoted in
+        // Phase 1 now that Vary → Surface → Wave is the Basic-tier path,
+        // exponential/logarithmic/power were already advanced). An empty-
+        // for-Basic-tier dropdown is worse than no dropdown — gate the
+        // whole button, same pattern as the 2D dropdown in A1.
+        _mapperDropdown.el.classList.add('nc-advanced-only');
         toolbar.appendChild(_mapperDropdown.el);
+
+        // ── Vary ──────────────────────────────────────────────────────────────
+        // Basic-tier front door for "vary this geometry and explore its
+        // possible states" — unifies Noise, Wave, and Morph behind one
+        // conceptual action rather than requiring a new user to understand
+        // which of the Transform/Mapper/Blend dropdowns happens to contain
+        // the thing that makes a shape wiggle. See _toggleVaryPanel.
+        const _varyBtn = this._makeButton('✨ Vary', () => this._toggleVaryPanel(_varyBtn));
+        _varyBtn.title = 'Vary this shape\'s surface, or morph it into another shape';
+        _varyBtn.style.cssText += 'border-color: rgba(255,150,220,0.35); color: rgba(255,200,235,0.9);';
+        toolbar.appendChild(_varyBtn);
 
         // ── Section 3: HISTORY ────────────────────────────────────────────────
         // Camera zoom, view presets, card layout, and card zoom have all moved
@@ -2053,7 +2075,8 @@ function _isConvexPolygon(vertices) {
             (nodeId) => this._armPaintBrush(nodeId),
             (nodeId) => this._armPaintFlood(nodeId),
             (nodeId) => this._clearPaintMask(nodeId),
-            (nodeId, field, value) => this._onMaskParamChange(nodeId, field, value)
+            (nodeId, field, value) => this._onMaskParamChange(nodeId, field, value),
+            (nodeId) => this._toggleFreezeVaryNode(nodeId)
         );
 
         // Select on header click
@@ -3089,11 +3112,51 @@ function _isConvexPolygon(vertices) {
         this.sceneManager._renderRayMarch(); // blocking compile: back to correct empty-mask visual
     }
 
+    /**
+     * Force whichever GPU shader the CURRENT render mode uses (GLSL or Ray
+     * March) to compile RIGHT NOW, for the graph as it stands at this exact
+     * moment — a generic version of _prewarmPaintShader's technique, usable
+     * anywhere a caller is about to make a change that will force a genuine
+     * shader source-text change (not just a uniform value change) and wants
+     * that compile to happen BEFORE the user-visible transition, rather
+     * than reactively on the frame that shows the change. Currently used
+     * by _toggleFreezeVaryNode's Freeze branch — see that method's comment
+     * for the measured ~260ms compile cost this avoids exposing mid-click.
+     *
+     * No-op in marchingSquares mode (no GPU shader to warm) or if nothing
+     * is renderable yet.
+     */
+    _prewarmSourceForCurrentGraph() {
+        const mode = this.sceneManager.renderMode;
+        if (mode !== 'glsl' && mode !== 'rayMarch') return;
+        if (!this.sceneManager._graphIsRenderable()) return;
+
+        this.sceneManager.evaluator.invalidate();
+        const time = (performance.now() - this.sceneManager._startTime) / 1000;
+        const { source } = this.sceneManager.glslEvaluator.generate(time, mode === 'rayMarch' ? '3d' : '2d');
+        if (!source) return;
+
+        const renderer = mode === 'rayMarch' ? this.sceneManager.rayMarchRenderer : this.sceneManager.sdfRenderer;
+        const cacheKey  = mode === 'rayMarch' ? '_lastRayMarchSource' : '_lastGLSLSource';
+
+        if (source === this.sceneManager[cacheKey]) return; // already compiled, nothing to warm
+
+        const result = renderer.compile(source);
+        if (result.ok) {
+            this.sceneManager[cacheKey] = source;
+        }
+        // On failure, deliberately leave the cache key untouched — the
+        // normal reactive render path will retry and surface the compile
+        // error through its usual console.error, same as any other
+        // ordinary compile failure.
+    }
+
     _clearPaintMask(nodeId) {
         this._undo.snapshot();
         const graph = this.stateStore.nodeGraph;
         graph.updateNodeMask(nodeId, 'samples', []);
         graph.updateNodeMask(nodeId, 'strokeBreaks', []);
+        graph.updateNodeMask(nodeId, 'strokeLengths', []);
         graph.updateNodeMask(nodeId, 'enabled', false);
         this.sceneManager.evaluator.invalidate();
         this._rebuildCards();
@@ -3158,22 +3221,16 @@ function _isConvexPolygon(vertices) {
             this.sceneManager.controls.enabled = false;
             this._undo.snapshot();
 
-            const node = this.stateStore.nodeGraph.nodes.get(this._paintBrushMode);
+                        const node = this.stateStore.nodeGraph.nodes.get(this._paintBrushMode);
             const existingMode = node?.mask?.mode;
-            // Snapshot whatever was already COMMITTED (finished, baked
-            // strokes from earlier in this session) BEFORE the live
-            // preview above starts overwriting mask.samples with THIS
-            // stroke's raw points. This is the actual fix for strokes
-            // wiping each other: once a stroke bakes, mode becomes
-            // 'geodesic' — never 'euclidean' — so a check that only
-            // continued appending while mode==='euclidean' always failed
-            // starting with the SECOND stroke, silently discarding the
-            // first.
             this._priorCommittedSamples = (existingMode === 'geodesic' && Array.isArray(node?.mask?.samples))
               ? [...node.mask.samples]
               : [];
             this._priorStrokeBreaks = (existingMode === 'geodesic' && Array.isArray(node?.mask?.strokeBreaks))
               ? [...node.mask.strokeBreaks]
+              : [];
+            this._priorStrokeLengths = (existingMode === 'geodesic' && Array.isArray(node?.mask?.strokeLengths))
+              ? [...node.mask.strokeLengths]
               : [];
             this._paintStrokeBuffer = [];
 
@@ -3198,7 +3255,8 @@ function _isConvexPolygon(vertices) {
                     nodeId,
                     this._paintStrokeBuffer,
                     this._priorCommittedSamples,
-                    this._priorStrokeBreaks
+                    this._priorStrokeBreaks,
+                    this._priorStrokeLengths
                 );
                 if (!ok) {
                     this._showToast('Could not refine the painted region — keeping the quick preview instead.', 3000);
@@ -3698,7 +3756,735 @@ function _isConvexPolygon(vertices) {
       }, 50);
     }
 
-    _addTransformNode(type) {
+    /**
+     * Shared target-resolution helper — extracted from what used to be
+     * inlined in _addTransformNode, so every "add a node that should
+     * auto-wire to an obvious target" entry point (the Transform dropdown,
+     * and now Vary's Noise/Wave/Morph) resolves a target using IDENTICAL
+     * priority logic, rather than each accumulating its own subtly
+     * different rules over time.
+     *
+     * Priority 1: the currently selected card, if it's a valid chain root
+     *   (a geometry primitive or a linear/single-input transform node) —
+     *   walked forward to the TAIL of whatever chain it starts, via
+     *   findChainTail, so the new node extends the chain rather than
+     *   inserting mid-chain.
+     * Priority 2: if nothing usable was selected, and there is EXACTLY
+     *   ONE geometry primitive in the graph with no outgoing 'sdf' edges
+     *   yet, target that primitive directly — the "first primitive + first
+     *   action" convenience case.
+     * Otherwise: no target could be resolved.
+     *
+     * Matches the ORIGINAL _addTransformNode algorithm exactly, including
+     * its quirk of collecting messages from BOTH priority levels when
+     * applicable (e.g. "selected node is a merge type" AND "N primitives
+     * present" can both fire in the same call) — callers get the full
+     * `messages` array and decide how to surface it (console.info for the
+     * Advanced-tier dropdown path, a toast for Vary's beginner-oriented
+     * front door).
+     *
+     * @param {number|null} excludeNodeId  Node id to exclude from candidacy
+     *   (typically a just-created new node, when the caller creates it
+     *   before resolving — pass null if the new node doesn't exist yet,
+     *   as Vary's dispatchers do).
+     * @returns {{ok: boolean, chainTailId: number|null, chainTailPort: string|null, messages: string[]}}
+     */
+    _resolveChainTarget(excludeNodeId = null) {
+      const graph = this.stateStore.nodeGraph;
+
+      const GEOM_TYPES = new Set([
+        'circle','regularPolygon','triangle','arc','polytope','lineSegment',
+        'sphere','box','cylinder','capsule','torus','cone','plane'
+      ]);
+      const LINEAR_XFORM = new Set([
+        'noiseDisplaceNode','twistNode','bendNode',
+        'repeatNode','tilingNode','symmetryFoldNode','symmetryOrbitNode','mobiusNode',
+      ]);
+      const MERGE_TYPES = new Set([
+        'schurBlend','rBlend','morphBlend','embedNode',
+        'rUnion','rIntersection','rDifference','ifsBlend'
+      ]);
+
+      const findChainTail = (startId) => {
+        let current = startId;
+        const visited = new Set();
+        while (true) {
+          if (visited.has(current)) break;
+          visited.add(current);
+          const currentNode = graph.nodes.get(current);
+          if (!currentNode) break;
+          const outEdgesFromSdf    = graph.getOutgoingEdges(current, 'sdf')    || [];
+          const outEdgesFromResult = graph.getOutgoingEdges(current, 'result') || [];
+          const allOutEdges        = [...outEdgesFromSdf, ...outEdgesFromResult];
+          if (allOutEdges.length === 0) break;
+          const nextEdge = allOutEdges[0];
+          const nextId   = nextEdge.toNode;
+          const nextNode = graph.nodes.get(nextId);
+          if (!nextNode) break;
+          if (MERGE_TYPES.has(nextNode.type)) break;
+          if (nextNode.type === 'outputNode') break;
+          current = nextId;
+        }
+        return current;
+      };
+
+      const outPortOf = (nodeType) => GEOM_TYPES.has(nodeType) ? 'sdf' : 'result';
+
+      let chainRootId   = null;
+      let chainTailId   = null;
+      let chainTailPort = null;
+      const messages = [];
+
+      // ── Priority 1: selected node ──────────────────────────────────────
+      if (this._selectedIds.size > 0) {
+        const selId   = [...this._selectedIds].pop();
+        const selNode = graph.nodes.get(selId);
+
+        if (selNode && selId !== excludeNodeId) {
+          if (GEOM_TYPES.has(selNode.type) || LINEAR_XFORM.has(selNode.type)) {
+            chainRootId   = selId;
+            chainTailId   = findChainTail(selId);
+            chainTailPort = outPortOf(graph.nodes.get(chainTailId)?.type);
+          } else {
+            messages.push(
+              `Selected node "${selNode.type}" is a merge/output node. ` +
+              `Wire the new node manually using drag-connect.`
+            );
+          }
+        }
+      }
+
+      // ── Priority 2: single unwired primitive fallback ───────────────────
+      if (!chainRootId) {
+        const prims = [];
+        graph.nodes.forEach((n, id) => {
+          if (id === excludeNodeId) return;
+          if (GEOM_TYPES.has(n.type)) prims.push(id);
+        });
+
+        if (prims.length === 1) {
+          const pid = prims[0];
+          const existingOut = graph.getOutgoingEdges(pid, 'sdf') || [];
+          if (existingOut.length === 0) {
+            chainRootId   = pid;
+            chainTailId   = pid;
+            chainTailPort = 'sdf';
+          } else {
+            messages.push(
+              `Primitive (id:${pid}) is already wired. ` +
+              `Click a node card to select it, then try again ` +
+              `to extend that branch.`
+            );
+          }
+        } else if (prims.length > 1) {
+          messages.push(
+            `${prims.length} primitives present — click a node card to select one, ` +
+            `then try again to extend that branch.`
+          );
+        }
+      }
+
+      if (!chainTailId) {
+        messages.push('No chain root found — wire the new node manually using drag-connect.');
+        return { ok: false, chainTailId: null, chainTailPort: null, messages };
+      }
+
+      return { ok: true, chainTailId, chainTailPort, messages };
+    }
+
+    /**
+     * Wire a resolved chain-tail's output into a newly created node's input
+     * port, and — if that chain tail was previously the thing feeding the
+     * Output node directly — redirect that edge to come from the new node
+     * instead, so the new node's effect is not silently bypassed on render.
+     * Extracted from _addTransformNode's inline wiring block; shared with
+     * Vary's Noise/Morph dispatchers (Wave does NOT use this — see
+     * _addVaryWave's header for why mapper wiring is structurally different).
+     *
+     * @param {number} chainTailId
+     * @param {string} chainTailPort   'sdf' | 'result' (from _resolveChainTarget)
+     * @param {number} newNodeId
+     * @param {string} newNodeInPort   Which input port on the new node to wire
+     *   the chain tail into — 'sdf' for transform-style nodes, 'sdfA' for
+     *   blend-style nodes like morphBlend.
+     */
+    _wireChainTailToNewNode(chainTailId, chainTailPort, newNodeId, newNodeInPort) {
+      const graph = this.stateStore.nodeGraph;
+      try {
+        graph.addEdge(chainTailId, chainTailPort, newNodeId, newNodeInPort);
+        console.log(
+          `Auto-wired chain tail: ${chainTailId}(${chainTailPort}) → ${newNodeId}(${newNodeInPort})`
+        );
+      } catch (e) {
+        console.warn('Auto-wire tail→new node failed:', e.message);
+        return;
+      }
+
+      let existingOutNode = null;
+      graph.nodes.forEach(n => { if (n.type === 'outputNode') existingOutNode = n; });
+      if (!existingOutNode) return;
+
+      const outEdges = graph.getAllIncomingEdges(existingOutNode.id, 'sdf') || [];
+      const tailWasToOutput = outEdges.some(e => e.fromNode === chainTailId);
+      if (!tailWasToOutput) return;
+
+      const oldEdge = outEdges.find(e => e.fromNode === chainTailId);
+      if (oldEdge) {
+        graph.removeEdge(oldEdge.id);
+      }
+      try {
+        graph.addEdge(newNodeId, 'result', existingOutNode.id, 'sdf');
+      } catch (e) { /* edge already exists */ }
+    }
+
+    /**
+     * Vary → Surface → Noise. Creates a noiseDisplaceNode and wires it
+     * using the SAME target-resolution priority as the Transform
+     * dropdown's "Noise Disp." entry (see _resolveChainTarget's header) —
+     * but unlike that dropdown path, Vary does NOT create an orphaned
+     * node when no target resolves. Vary presents itself as a high-level
+     * "vary this shape" action, not a graph-editing operation, so a
+     * failed resolution means nothing is created and the user gets a
+     * plain, visible instruction instead of a card they now have to
+     * manually wire or delete.
+     */
+    _addVaryNoise() {
+      const resolution = this._resolveChainTarget(null);
+      if (!resolution.ok) {
+        resolution.messages.forEach(m => console.info(m));
+        this._showToast('Select a shape to vary.', 3000);
+        return;
+      }
+
+      this._undo.snapshot();
+      const graph = this.stateStore.nodeGraph;
+      const newNode = graph.addNode(
+        'noiseDisplaceNode',
+        { amplitude: 0.3, frequency: 3, animated: 'no' },
+        this._nextCardPosition()
+      );
+      this._wireChainTailToNewNode(resolution.chainTailId, resolution.chainTailPort, newNode.id, 'sdf');
+
+      setTimeout(() => {
+        this._rebuildCards();
+        this._drawEdges();
+        this._updateGraphStatusLabel();
+      }, 50);
+    }
+
+    /**
+     * Vary → Surface → Wave. Creates a sinusoidalMapper and wires it into
+     * the resolved target's 'mapper' port — structurally different from
+     * Noise/Morph, since a mapper doesn't sit in the sdf/result chain at
+     * all (see NodeSpec.js's "Universal mapper port injection" section);
+     * it attaches directly to a single SDF-producing node via that node's
+     * OWN 'mapper' input port, which every geometry/blend/transform node
+     * carries automatically. So there is no chain-tail "wire in, redirect
+     * output" step here — the target's own sdf/result output is completely
+     * untouched by adding a mapper to it.
+     *
+     * Uses the SAME target-resolution priority as Noise (via
+     * _resolveChainTarget) so "the obvious shape" means the same thing
+     * everywhere in Vary.
+     *
+     * PHASE 1 KNOWN LIMITATION (see the Vary design discussion): if the
+     * resolved target already has a painted Surface Region, Wave's effect
+     * will be automatically confined to it — this is _applyNodeTransform's
+     * existing, unconditional behavior for ANY node with a mask, and Wave
+     * currently has no override. Phase 2 introduces an explicit "Affect:
+     * Whole shape / Painted region" choice; until then, Vary surfaces this
+     * as an advisory toast rather than silently surprising the user.
+     */
+    _addVaryWave() {
+      const resolution = this._resolveChainTarget(null);
+      if (!resolution.ok) {
+        resolution.messages.forEach(m => console.info(m));
+        this._showToast('Select a shape to vary.', 3000);
+        return;
+      }
+
+      this._undo.snapshot();
+      const graph = this.stateStore.nodeGraph;
+      const targetNode = graph.nodes.get(resolution.chainTailId);
+      const targetHasMask = maskHasContent(targetNode?.mask);
+
+      const newNode = graph.addNode(
+        'sinusoidalMapper',
+        { a: 1, b: 4, c: 0, e: 0, animated: 'no' },
+        this._nextCardPosition()
+      );
+      try {
+        graph.addEdge(newNode.id, 'mapper', resolution.chainTailId, 'mapper');
+        console.log(`Auto-wired mapper: ${newNode.id}(mapper) → ${resolution.chainTailId}(mapper)`);
+      } catch (e) {
+        console.warn('Auto-wire Wave→target failed:', e.message);
+      }
+
+      if (targetHasMask) {
+        this._showToast(
+          'This will only affect your painted region — clear it on the shape\'s card if you want the whole surface.',
+          4500
+        );
+      }
+
+      setTimeout(() => {
+        this._rebuildCards();
+        this._drawEdges();
+        this._updateGraphStatusLabel();
+      }, 50);
+    }
+
+    /**
+     * Vary → Morph. Creates a morphBlend node and auto-wires the resolved
+     * target into its sdfA port, using the SAME target-resolution priority
+     * as Noise/Wave. sdfB is deliberately left for the user to drag-connect
+     * manually — Vary has no way to know which second shape the user wants
+     * to morph toward at creation time, unlike Noise/Wave which only ever
+     * need one input.
+     */
+    _addVaryMorph() {
+      const resolution = this._resolveChainTarget(null);
+      if (!resolution.ok) {
+        resolution.messages.forEach(m => console.info(m));
+        this._showToast('Select a shape to vary.', 3000);
+        return;
+      }
+
+      this._undo.snapshot();
+      const graph = this.stateStore.nodeGraph;
+      const newNode = graph.addNode(
+        'morphBlend',
+        { t: 0.5, animated: 'no' },
+        this._nextCardPosition()
+      );
+      this._wireChainTailToNewNode(resolution.chainTailId, resolution.chainTailPort, newNode.id, 'sdfA');
+
+      this._showToast('Drag-connect a second shape into this Morph node\'s "sdfB" input to complete the morph.', 4000);
+
+      setTimeout(() => {
+        this._rebuildCards();
+        this._drawEdges();
+        this._updateGraphStatusLabel();
+      }, 50);
+    }
+
+    /**
+     * Toggle Freeze / Explore for a Vary-created node (sinusoidalMapper,
+     * morphBlend, noiseDisplaceNode). This is a STOPGAP UI — a temporary
+     * button living directly on the node's own card until the proper
+     * Explore/Freeze interaction (per-node scrub control, camera attention
+     * on freeze) is built as part of the presentation/sidebar work.
+     *
+     * Freeze: reads whatever value the node's animated formula is CURRENTLY
+     * producing (at the evaluator's current time), writes that exact value
+     * into the node's own static param, and sets animated='no'. This makes
+     * the frozen geometry identical to what was on screen the instant
+     * before freezing — no jump, no re-evaluation surprise.
+     *
+     * Explore: flips animated back to 'yes'. KNOWN LIMITATION: for
+     * sinusoidalMapper and morphBlend, resuming does not perfectly continue
+     * from the frozen moment — both nodes' animated formulas are written in
+     * terms of ABSOLUTE evaluator time rather than an offset from where
+     * they were frozen (morphBlend's animated branch ignores the stored
+     * 't' entirely; sinusoidalMapper's adds a fresh sin(time*speed) term on
+     * top of the frozen phase), so there can be a visible jump when
+     * exploration resumes. This is exactly the "continuity" territory we
+     * deferred — "afforded the ability to choose a starting position" was
+     * explicitly left as a future enhancement in the Vary Explore/Freeze
+     * design discussion. noiseDisplaceNode does not have this problem: its
+     * frozenOffset is ADDITIVE (see NodeEvaluator.js/GLSLEvaluator.js), so
+     * resuming naturally continues from the frozen state with no jump.
+     *
+     * Also triggers a timestamped autosave and offers STL export via a
+     * toast — freezing is the first point at which this node's contribution
+     * to the scene is guaranteed reproducible regardless of when export is
+     * actually clicked (see _showFreezeExportToast).
+     */
+    _toggleFreezeVaryNode(nodeId) {
+        const graph = this.stateStore.nodeGraph;
+        const node = graph.nodes.get(nodeId);
+        if (!node) return;
+
+        const isAnimated = node.params.animated === 'yes';
+        this._undo.snapshot();
+
+        if (isAnimated) {
+            // ── FREEZE ────────────────────────────────────────────────────
+            // Use the time value that produced the LAST FRAME ACTUALLY
+            // DRAWN (see SceneManager._loop()'s _lastRenderedTime), not a
+            // fresh performance.now() sample taken here. The animation
+            // loop can advance several frames between "the frame the user
+            // saw and decided to click on" and "this handler actually
+            // running" — sampling fresh time here silently freezes a LATER
+            // moment than what was on screen, which is what produced the
+            // visible jump at the end of the freeze pause. evaluator._time
+            // is a safe fallback for the (essentially theoretical) case
+            // where this fires before the loop has rendered a first frame.
+            const time = this.sceneManager._lastRenderedTime ?? (this.sceneManager.evaluator._time ?? 0);
+
+            if (node.type === 'sinusoidalMapper') {
+                const speed = node.params.speed ?? 0.8;
+                const currentPhase = (node.params.c ?? 0) + Math.sin(time * speed) * Math.PI;
+                graph.updateNodeParam(nodeId, 'c', currentPhase);
+            } else if (node.type === 'morphBlend') {
+                const speed = node.params.speed ?? 0.8;
+                // FIX: include the currently-accumulated morphPhaseOffset —
+                // the live formula is angle = t*speed + morphPhaseOffset, so
+                // omitting it here was correct only on the very FIRST freeze
+                // (offset defaults to 0) and produced a real jump on every
+                // freeze after an Explore had already set a nonzero offset.
+                const frozenAngle = time * speed + (node.params.morphPhaseOffset ?? 0);
+                const currentT = (Math.sin(frozenAngle) + 1) / 2;
+                graph.updateNodeParam(nodeId, 't', currentT);
+                // Persist the ANGLE itself (not just its sine) so Explore
+                // below can reconstruct exact VELOCITY, not just position —
+                // see the Explore branch's matching comment.
+                graph.updateNodeParam(nodeId, 'frozenAngle', frozenAngle);
+            } else if (node.type === 'noiseDisplaceNode') {
+                const speed = node.params.speed ?? 0.4;
+                // FIX: subtract resumedAtTime — same bug shape as morphBlend
+                // above. The live formula is frozenOffset + (t - resumedAtTime)*speed;
+                // using time*speed unqualified only matched it on the very
+                // first freeze, when resumedAtTime still defaulted to 0.
+                const resumedAtTime = node.params.resumedAtTime ?? 0;
+                const currentOffset = (node.params.frozenOffset ?? 0) + (time - resumedAtTime) * speed;
+                graph.updateNodeParam(nodeId, 'frozenOffset', currentOffset);
+            } else {
+                return; // not a recognized Vary-animatable type
+            }
+
+            graph.updateNodeParam(nodeId, 'animated', 'no');
+            // Prewarm BEFORE the visible render call below. Freezing flips
+            // this node's animated-ternary in the generated GLSL (the live
+            // uTime term disappears from its formula), which is a genuine
+            // shader SOURCE TEXT change — unlike ordinary param tweaks
+            // (depth, regionSize, etc.) which are uniform-only and never
+            // recompile. Measured cost: ~260ms blocking compile on this
+            // machine. Left reactive, that compile happens on the very
+            // frame the user is watching transition from animated to
+            // frozen — a quarter-second stall that reads as a jerky
+            // "snap" right at the click. Compiling it here, silently,
+            // means the expensive part is already done by the time
+            // _renderInPlace() below runs the frame the user actually
+            // sees. Same technique used earlier for the paint-mask
+            // recompile-storm fix.
+            this._prewarmSourceForCurrentGraph();
+        } else {
+            // ── EXPLORE (resume) ─────────────────────────────────────────
+            // Same reasoning as the Freeze branch above — anchor to the
+            // last actually-drawn frame's time, not a fresh sample.
+            const time = this.sceneManager._lastRenderedTime ?? (this.sceneManager.evaluator._time ?? 0);
+
+            if (node.type === 'noiseDisplaceNode') {
+                // Record the ABSOLUTE time we resumed at. The live formula
+                // (see NodeEvaluator.js/GLSLEvaluator.js) subtracts this back
+                // out, so the animated term starts at exactly zero on the
+                // frame Explore is clicked, then grows from there — a true
+                // continuation from frozenOffset, not a jump to
+                // frozenOffset + (whatever the absolute clock happens to
+                // read right now).
+                graph.updateNodeParam(nodeId, 'resumedAtTime', time);
+            } else if (node.type === 'sinusoidalMapper') {
+                // sinusoidalMapper's animated phase is c + sin(time*speed)*π
+                // — an ABSOLUTE-time formula, not additive like noise's
+                // offset. To resume without a jump, solve for a NEW static
+                // 'c' such that the animated formula evaluates to the
+                // FROZEN phase at the exact moment Explore is clicked:
+                //   frozenPhase = newC + sin(time*speed)*π
+                //   newC = frozenPhase - sin(time*speed)*π
+                // From that instant onward the oscillation continues
+                // naturally, since the live term is once again being added
+                // on top of a correctly-anchored base.
+                const speed = node.params.speed ?? 0.8;
+                const frozenPhase = node.params.c ?? 0;
+                const newC = frozenPhase - Math.sin(time * speed) * Math.PI;
+                graph.updateNodeParam(nodeId, 'c', newC);
+            } else if (node.type === 'morphBlend') {
+                // FIX: reconstruct from the stored ANGLE (set by the Freeze
+                // branch above), not by re-deriving one via Math.asin.
+                // asin always returns the ascending branch — if the shape
+                // was actually frozen while descending, the old code always
+                // resumed as if ascending, producing a visible direction
+                // reversal (a velocity discontinuity, distinct from a
+                // position jump) the instant Explore was clicked. Reading
+                // the angle we ourselves stored at Freeze time is exact in
+                // both position AND velocity, with no branch ambiguity.
+                const speed = node.params.speed ?? 0.8;
+                const frozenAngle = node.params.frozenAngle ?? 0;
+                const phaseOffset = frozenAngle - time * speed;
+                graph.updateNodeParam(nodeId, 'morphPhaseOffset', phaseOffset);
+            }
+
+            graph.updateNodeParam(nodeId, 'animated', 'yes');
+            // Symmetric with the Freeze branch above: flipping animated
+            // back to 'yes' is the SAME kind of genuine source-text change
+            // (the ternary swings back to including the live time term),
+            // so it deserves the same silent-prewarm treatment rather than
+            // risking its own visible stall on resume.
+            this._prewarmSourceForCurrentGraph();
+        }
+
+        // Deliberately NOT nulling _lastGLSLSource/_lastRayMarchSource here.
+        // Both the Freeze and Explore branches above already call
+        // _prewarmSourceForCurrentGraph(), which compiles the POST-change
+        // shader and sets these cache keys to match it — exactly so that
+        // the _renderInPlace() call below hits a cache HIT and skips
+        // recompiling on the visible frame. Nulling them here unconditionally
+        // (the original code did this) discarded that work immediately
+        // after it ran, forcing the SAME ~260ms compile to happen a SECOND
+        // time — now on the frame the user is actually watching, which is
+        // the actual mechanism behind the jerky "snap" at freeze. generate()
+        // already diffs source text on every call and recompiles correctly
+        // on its own whenever something genuinely changed that the prewarm
+        // didn't anticipate — this blanket null was never load-bearing for
+        // correctness, only harmful here.
+        this.sceneManager.evaluator.invalidate();
+        this._rebuildCards();
+        this._renderInPlace();
+
+        if (isAnimated) {
+            // Just froze — save now (never lose a frozen state to an
+            // ungraceful tab close) and offer export, since this is the
+            // first moment this node's contribution is guaranteed
+            // reproducible regardless of when the export click happens.
+            const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            saveScene(this.stateStore.nodeGraph, `autosave-frozen-${ts}`, { renderMode: this.sceneManager.renderMode })
+                .catch(() => {});
+            this._showFreezeExportToast();
+        }
+    }
+
+    /**
+     * Toast shown right after a Freeze — offers a one-click path to STL
+     * export, reusing the EXISTING _exportSTLWithUI() flow (no new export
+     * code). See _toggleFreezeVaryNode's header for why freeze-time is a
+     * meaningful moment to offer this: it's the first point at which the
+     * just-frozen node's contribution to the scene is guaranteed to match
+     * whatever gets exported, regardless of when the export click happens.
+     * (If other nodes in the scene are still animated, the export is not
+     * fully deterministic scene-wide — this toast only guarantees it for
+     * the node that was just frozen.)
+     */
+    _showFreezeExportToast() {
+        const existing = document.getElementById('nc-toast');
+        if (existing) existing.remove();
+
+        const t = document.createElement('div');
+        t.id = 'nc-toast';
+        t.style.cssText = `
+            position: fixed;
+            bottom: 28px;
+            left: 50%;
+            transform: translateX(-50%) translateY(8px);
+            opacity: 0;
+            background: rgba(20,20,28,0.97);
+            border: 1px solid rgba(120,200,255,0.5);
+            color: rgba(190,225,255,0.95);
+            font-size: 13px;
+            font-family: var(--font-sans, sans-serif);
+            padding: 10px 14px;
+            border-radius: 6px;
+            z-index: 3000;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.45);
+            max-width: 560px;
+            transition: opacity 0.18s ease, transform 0.18s ease;
+        `;
+
+        const msg = document.createElement('span');
+        msg.textContent = 'Frozen and saved. Want to 3D print this exact state?';
+        t.appendChild(msg);
+
+        const btn = document.createElement('button');
+        btn.textContent = '🖨 Export STL';
+        btn.style.cssText = `
+            background: rgba(120,200,255,0.18);
+            border: 1px solid rgba(120,200,255,0.5);
+            border-radius: 4px;
+            color: rgba(210,235,255,0.95);
+            font-size: 12px;
+            padding: 4px 10px;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        `;
+        btn.addEventListener('mouseenter', () => btn.style.background = 'rgba(120,200,255,0.3)');
+        btn.addEventListener('mouseleave', () => btn.style.background = 'rgba(120,200,255,0.18)');
+        btn.addEventListener('click', () => {
+            t.remove();
+            this._exportSTLWithUI();
+        });
+        t.appendChild(btn);
+
+        document.body.appendChild(t);
+        requestAnimationFrame(() => {
+            t.style.opacity = '1';
+            t.style.transform = 'translateX(-50%) translateY(0)';
+        });
+
+        setTimeout(() => {
+            if (!document.body.contains(t)) return;
+            t.style.opacity = '0';
+            t.style.transform = 'translateX(-50%) translateY(4px)';
+            setTimeout(() => t.remove(), 220);
+        }, 8000);
+    }
+
+    /**
+     * Toggle the Vary panel — the Basic-tier front door for "vary this
+     * geometry and explore its possible states." Two screens:
+     *   Screen 1 — Surface | Morph
+     *   Screen 2 (Surface only) — Noise | Wave
+     * Morph has no further sub-choice, so clicking it dispatches directly.
+     * Structurally modeled on _togglePresetPanel (small floating card list
+     * anchored under the toolbar button, closes on outside click) but
+     * supports switching between two screens in place — _makeCustomDropdown's
+     * flat single-level pattern doesn't fit this two-step flow.
+     */
+    _toggleVaryPanel(anchorEl) {
+      const existing = document.getElementById('nc-vary-panel');
+      if (existing) { existing.remove(); return; }
+
+      const anchorRect = anchorEl.getBoundingClientRect();
+
+      const panel = document.createElement('div');
+      panel.id = 'nc-vary-panel';
+      panel.style.cssText = `
+        position: fixed;
+        top: ${anchorRect.bottom + 6}px;
+        left: ${anchorRect.left}px;
+        background: rgba(16,16,22,0.98);
+        border: 1px solid rgba(255,255,255,0.14);
+        border-radius: 8px;
+        padding: 14px 16px 12px;
+        z-index: 2000;
+        pointer-events: auto;
+        min-width: 300px;
+        max-width: 360px;
+        box-shadow: 0 8px 32px rgba(0,0,0,0.55);
+        font-family: var(--font-sans, sans-serif);
+      `;
+
+      const content = document.createElement('div');
+      panel.appendChild(content);
+
+      const _cardBtn = (icon, title, desc, onClick) => {
+        const card = document.createElement('div');
+        card.style.cssText = `
+          background: rgba(255,255,255,0.05);
+          border: 1px solid rgba(255,255,255,0.1);
+          border-radius: 6px;
+          padding: 10px 12px;
+          margin-bottom: 8px;
+          cursor: pointer;
+          transition: background 0.15s ease;
+          display: flex;
+          align-items: flex-start;
+          gap: 10px;
+        `;
+        card.addEventListener('mouseenter', () => card.style.background = 'rgba(255,255,255,0.10)');
+        card.addEventListener('mouseleave', () => card.style.background = 'rgba(255,255,255,0.05)');
+        card.addEventListener('click', onClick);
+
+        const iconEl = document.createElement('span');
+        iconEl.textContent = icon;
+        iconEl.style.cssText = 'font-size:18px; line-height:1.3; flex-shrink:0;';
+
+        const textWrap = document.createElement('div');
+        const titleEl = document.createElement('div');
+        titleEl.textContent = title;
+        titleEl.style.cssText = 'font-size:13px; font-weight:600; color:rgba(255,255,255,0.9); margin-bottom:2px;';
+        const descEl = document.createElement('div');
+        descEl.textContent = desc;
+        descEl.style.cssText = 'font-size:11px; opacity:0.6; line-height:1.4; color:rgba(220,220,230,0.85);';
+        textWrap.appendChild(titleEl);
+        textWrap.appendChild(descEl);
+
+        card.appendChild(iconEl);
+        card.appendChild(textWrap);
+        return card;
+      };
+
+      const renderScreen1 = () => {
+        content.innerHTML = '';
+
+        const hdr = document.createElement('div');
+        hdr.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;';
+        const ttl = document.createElement('span');
+        ttl.textContent = 'Vary — what do you want to vary?';
+        ttl.style.cssText = 'font-size:13px; font-weight:600; color:rgba(255,255,255,0.9);';
+        const cls = document.createElement('button');
+        cls.textContent = '✕';
+        cls.style.cssText = 'background:none; border:none; color:rgba(255,255,255,0.4); font-size:13px; cursor:pointer; padding:0;';
+        cls.addEventListener('click', () => panel.remove());
+        hdr.appendChild(ttl);
+        hdr.appendChild(cls);
+        content.appendChild(hdr);
+
+        content.appendChild(_cardBtn(
+          '〰️', 'Surface',
+          'Vary the surface of a single shape — noise or a periodic wave.',
+          () => renderScreen2Surface()
+        ));
+        content.appendChild(_cardBtn(
+          '⇄', 'Morph',
+          'Vary the relationship between two shapes, dissolving from one into the other.',
+          () => { panel.remove(); this._addVaryMorph(); }
+        ));
+      };
+
+      const renderScreen2Surface = () => {
+        content.innerHTML = '';
+
+        const hdr = document.createElement('div');
+        hdr.style.cssText = 'display:flex; align-items:center; gap:8px; margin-bottom:12px;';
+        const back = document.createElement('button');
+        back.textContent = '←';
+        back.title = 'Back';
+        back.style.cssText = 'background:none; border:none; color:rgba(255,255,255,0.5); font-size:14px; cursor:pointer; padding:0;';
+        back.addEventListener('click', () => renderScreen1());
+        const ttl = document.createElement('span');
+        ttl.textContent = 'Vary Surface';
+        ttl.style.cssText = 'font-size:13px; font-weight:600; color:rgba(255,255,255,0.9); flex:1;';
+        const cls = document.createElement('button');
+        cls.textContent = '✕';
+        cls.style.cssText = 'background:none; border:none; color:rgba(255,255,255,0.4); font-size:13px; cursor:pointer; padding:0;';
+        cls.addEventListener('click', () => panel.remove());
+        hdr.appendChild(back);
+        hdr.appendChild(ttl);
+        hdr.appendChild(cls);
+        content.appendChild(hdr);
+
+        content.appendChild(_cardBtn(
+          '≈', 'Noise',
+          'Adds an organic, bumpy texture to the surface.',
+          () => { panel.remove(); this._addVaryNoise(); }
+        ));
+        content.appendChild(_cardBtn(
+          '∿', 'Wave',
+          'Adds a rippling, periodic pattern to the surface. Can pulse over time.',
+          () => { panel.remove(); this._addVaryWave(); }
+        ));
+      };
+
+      renderScreen1();
+
+      setTimeout(() => {
+        const outside = (e) => {
+          if (!panel.contains(e.target) && e.target !== anchorEl) {
+            panel.remove();
+            document.removeEventListener('mousedown', outside);
+          }
+        };
+        document.addEventListener('mousedown', outside);
+      }, 120);
+
+      document.body.appendChild(panel);
+    }
+
+        _addTransformNode(type) {
     // ── V1 dimensional constraint guard ───────────────────────────────────────
     // Extrude and Revolve are 2D→3D bridges: they take a flat SDF as input
     // and produce a volumetric SDF. Applying them to a 3D primitive is
@@ -3756,7 +4542,6 @@ function _isConvexPolygon(vertices) {
       noisedisplace: { type: 'noiseDisplaceNode', params: { amplitude:0.3, frequency:3, animated:'no' } },
       twist:         { type: 'twistNode',         params: { strength:1.0 } },
       bend:          { type: 'bendNode',          params: { strength:0.5 } },
-      repeat:        { type: 'repeatNode',        params: { countX:3, countY:3, countZ:1, spacingX:3, spacingY:3, spacingZ:3 } },
       // Position / Orient — compositional 3D transform.
       // Lets the user move and rotate a sub-assembly before blending it
       // with other shapes. Distinct from the output-level placement sliders
@@ -3769,238 +4554,21 @@ function _isConvexPolygon(vertices) {
 
     const newNode = graph.addNode(def.type, def.params, this._nextCardPosition());
 
-    // ── Node type classification sets ──────────────────────────────────────
-    // Used to decide what can be a chain source and what is a merge boundary.
-
-    const GEOM_TYPES = new Set([
-      'circle','regularPolygon','triangle','arc','polytope','lineSegment',
-      'sphere','box','cylinder','capsule','torus','cone','plane'
-    ]);
-
-    // LINEAR_XFORM: nodes that participate in auto-chain walking.
-    const LINEAR_XFORM = new Set([
-      'noiseDisplaceNode','twistNode','bendNode',
-      'repeatNode','tilingNode','symmetryFoldNode','symmetryOrbitNode','mobiusNode',
-    ]);
-
-    // Merge nodes always require explicit wiring — they are never auto-chained
-    // because they have two input ports (sdfA, sdfB) and the system cannot
-    // guess which branch each source belongs to.
-    const MERGE_TYPES = new Set([
-      'schurBlend','rBlend','morphBlend','embedNode',
-      'rUnion','rIntersection','rDifference','ifsBlend'
-    ]);
-
-    // ── Chain tail walker ──────────────────────────────────────────────────
-    // Given a starting node ID, follow outgoing edges forward through the
-    // graph until we reach either:
-    //   a) a node with no outgoing edges (the current tail of the chain), or
-    //   b) a node whose next downstream node is a merge node or the output node.
-    // We stop BEFORE entering merge nodes or the output node because those
-    // are explicit wiring boundaries that the user must control manually.
-    //
-    // Example: sphere(4) → noise(7) → output(9)
-    //   findChainTail(4) returns 7, not 4, because 7 is the tail.
-    //   The new transform should be inserted after 7, not after 4.
-    //
-    // Example: sphere(4) → noise(7) → twist(11) → output(9)
-    //   findChainTail(4) returns 11.
-    //
-    // Example: sphere(4) → schurBlend(8)
-    //   findChainTail(4) returns 4, because the next node (schurBlend) is
-    //   a merge node and we stop before entering it.
-
-    const findChainTail = (startId) => {
-      let current = startId;
-      const visited = new Set();
-
-      while (true) {
-        // Cycle guard — should not happen in a valid DAG but prevents infinite loop
-        if (visited.has(current)) break;
-        visited.add(current);
-
-        const currentNode = graph.nodes.get(current);
-        if (!currentNode) break;
-
-        // Collect all outgoing edges from this node.
-        // Geometry nodes output on 'sdf'; transform nodes output on 'result'.
-        // We check both to handle any node type correctly.
-        const outEdgesFromSdf    = graph.getOutgoingEdges(current, 'sdf')    || [];
-        const outEdgesFromResult = graph.getOutgoingEdges(current, 'result') || [];
-        const allOutEdges        = [...outEdgesFromSdf, ...outEdgesFromResult];
-
-        // No outgoing edges — this node IS the tail, stop here.
-        if (allOutEdges.length === 0) break;
-
-        // Follow the first outgoing edge to the next node.
-        // (Nodes in a linear chain have exactly one outgoing edge.)
-        const nextEdge = allOutEdges[0];
-        const nextId   = nextEdge.toNode;
-        const nextNode = graph.nodes.get(nextId);
-        if (!nextNode) break;
-
-        // Stop BEFORE entering merge nodes.
-        // The tail is the current node (current), not the merge node (nextId).
-        // The user must explicitly wire into merge nodes.
-        if (MERGE_TYPES.has(nextNode.type)) break;
-
-        // Stop BEFORE entering the output node.
-        // The output node is always the terminal; we do not walk through it.
-        if (nextNode.type === 'outputNode') break;
-
-        // The next node is a valid continuation — advance to it.
-        current = nextId;
-      }
-
-      return current;
-    };
-
-    // ── Helper: which output port does a node type use? ────────────────────
-    // Geometry nodes output their SDF on the 'sdf' port.
-    // Transform nodes output on the 'result' port.
-    const outPortOf = (nodeType) =>
-      GEOM_TYPES.has(nodeType) ? 'sdf' : 'result';
-
-    // ── Find the chain root to extend ──────────────────────────────────────
-    // We look for the best starting point for the new chain, then walk to
-    // the tail of that chain so the new transform is appended at the end.
-    //
-    // Priority 1: A node card is explicitly selected (clicked by the user).
-    //   Walk from the selected node to the tail of its chain and wire from there.
-    //   This handles the case: user selects sphere, presses Add Transform —
-    //   the transform extends the sphere's chain even if it already has nodes
-    //   wired further down.
-    //   Merge nodes selected by the user are ignored (they cannot be chain roots).
-    //
-    // Priority 2: Exactly one geometry primitive is in the graph AND it has
-    //   no outgoing edges yet (completely unwired). In this case the intent
-    //   is unambiguous so we auto-chain automatically.
-    //   This is the "first primitive + first transform" convenience case.
-    //   If multiple primitives exist, or the primitive is already wired, we
-    //   do nothing and inform the user to select a card first.
-
-    let chainRootId   = null;   // the node we start walking from
-    let chainTailId   = null;   // the end of the chain (where we wire from)
-    let chainTailPort = null;   // 'sdf' or 'result' depending on tail node type
-
-    // ── Priority 1: selected node ──────────────────────────────────────────
-    if (this._selectedIds.size > 0) {
-      // Take the most recently selected node ID
-      const selId   = [...this._selectedIds].pop();
-      const selNode = graph.nodes.get(selId);
-
-      if (selNode && selId !== newNode.id) {
-        // Only geometry and linear transform nodes can be chain roots.
-        // Merge nodes (schurBlend, rUnion etc) cannot be chain roots because
-        // they do not have a simple single-output chain structure.
-        if (GEOM_TYPES.has(selNode.type) || LINEAR_XFORM.has(selNode.type)) {
-          // The user selected a valid chain node.
-          // Walk forward to find the tail of the chain that starts here.
-          // Example: user selects sphere(4) in chain sphere→noise→output.
-          //   findChainTail(4) returns noise(7) — the actual tail.
-          //   The new transform is inserted after noise, not after sphere.
-          chainRootId   = selId;
-          chainTailId   = findChainTail(selId);
-          chainTailPort = outPortOf(graph.nodes.get(chainTailId)?.type);
-        } else {
-          // User selected a merge node or an unsupported type.
-          // Do not auto-chain — require explicit wiring.
-          console.info(
-            `Selected node "${selNode.type}" is a merge/output node. ` +
-            `Wire the new transform manually using drag-connect.`
-          );
-        }
-      }
-    }
-
-    // ── Priority 2: single unwired primitive fallback ──────────────────────
-    if (!chainRootId) {
-      // Count all geometry primitives in the graph (excluding the new node itself)
-      const prims = [];
-      graph.nodes.forEach((n, id) => {
-        if (id === newNode.id) return;
-        if (GEOM_TYPES.has(n.type)) prims.push(id);
-      });
-
-      if (prims.length === 1) {
-        const pid = prims[0];
-        // Only auto-chain if the primitive has no outgoing SDF edges yet.
-        // If it already has outgoing edges, it is already wired into something
-        // and we cannot safely determine the intent.
-        const existingOut = graph.getOutgoingEdges(pid, 'sdf') || [];
-        if (existingOut.length === 0) {
-          // Single primitive, completely unwired — safe to auto-chain.
-          chainRootId   = pid;
-          chainTailId   = pid;        // no chain yet, tail = root
-          chainTailPort = 'sdf';      // geometry nodes output on 'sdf'
-        } else {
-          // Primitive is already wired somewhere — ambiguous, require selection.
-          console.info(
-            `Primitive (id:${pid}) is already wired. ` +
-            `Click a node card to select it, then click Add Transform ` +
-            `to extend that branch.`
-          );
-        }
-      } else if (prims.length > 1) {
-        // Multiple primitives — cannot determine intent without selection.
-        console.info(
-          `${prims.length} primitives present — click a node card to select one, ` +
-          `then click Add Transform to extend that branch.`
-        );
-      }
-      // If prims.length === 0, the graph has no geometry at all.
-      // In that case chainRootId remains null and we skip all wiring below.
-    }
-
-    // ── Wire tail → new transform node ────────────────────────────────────
-    // If we found a valid chain tail, wire it to the new transform's input.
-    if (chainTailId) {
-      try {
-        graph.addEdge(chainTailId, chainTailPort, newNode.id, 'sdf');
-        console.log(
-          `Auto-wired chain tail: ${chainTailId}(${chainTailPort}) → ${newNode.id}(sdf)`
-        );
-      } catch(e) {
-        console.warn('Auto-wire tail→transform failed:', e.message);
-      }
-    } else {
-      console.info(
-        'No chain root found — wire the new transform manually using drag-connect.'
-      );
-    }
-
-    // ── Output node is NOT touched here ────────────────────────────────────
-    // The output node is created and wired automatically when the user
-    // clicks Render or a mode-switch button. _addTransformNode only wires
-    // primitives and transforms together into chains; it never reaches the
-    // output node. This keeps the output node lifecycle entirely owned by
-    // the render path.
-    //
-    // Exception: if an output node already exists from a previous render
-    // (e.g. after undo/redo or scene load) and the chain tail was previously
-    // wired to it, we repair that edge here so an existing working graph
-    // stays valid after a transform is inserted mid-chain.
-    const existingOutNode = (() => {
-      let found = null;
-      graph.nodes.forEach(n => { if (n.type === 'outputNode') found = n; });
-      return found;
-    })();
-
-    if (existingOutNode && chainTailId) {
-      const outEdges = graph.getAllIncomingEdges(existingOutNode.id, 'sdf') || [];
-      const tailWasToOutput = outEdges.some(e => e.fromNode === chainTailId);
-      if (tailWasToOutput) {
-        // The chain tail was wired to output before we inserted this transform.
-        // Remove the stale tail→output edge and re-wire newNode→output so the
-        // chain continues to reach the output without user intervention.
-        const oldEdge = outEdges.find(e => e.fromNode === chainTailId);
-        if (oldEdge) {
-          graph.removeEdge(oldEdge.id);
-        }
-        try {
-          graph.addEdge(newNode.id, 'result', existingOutNode.id, 'sdf');
-        } catch(e) { /* edge already exists */ }
-      }
+    // ── Target resolution + wiring ───────────────────────────────────────
+    // Delegates to _resolveChainTarget / _wireChainTailToNewNode — the same
+    // shared helpers Vary's Noise/Wave/Morph dispatchers use (see
+    // _resolveChainTarget's header for the full priority contract). This
+    // replaces what used to be inlined here; wiring behavior is unchanged.
+    // The only observable difference: the "selected node is a merge type" /
+    // "already wired" / "N primitives present" console.info messages are
+    // now generated by the shared helper with slightly generalized wording
+    // ("new node" instead of "new transform", since the helper no longer
+    // knows which UI affordance called it) — still console-only, never
+    // user-visible.
+    const resolution = this._resolveChainTarget(newNode.id);
+    resolution.messages.forEach(m => console.info(m));
+    if (resolution.ok) {
+      this._wireChainTailToNewNode(resolution.chainTailId, resolution.chainTailPort, newNode.id, 'sdf');
     }
 
     setTimeout(() => {
@@ -4866,8 +5434,26 @@ function _isConvexPolygon(vertices) {
         const graph = this.stateStore.nodeGraph;
         const outNode = this.sceneManager._ensureOutputNode();
 
+        // Tracks whether THIS call actually mutated the graph (added an
+        // edge, removed a stale one, changed an output param) — used at
+        // the bottom of this method to decide whether invalidating the
+        // shader caches is warranted. Previously the caches were nulled
+        // UNCONDITIONALLY on every call, even when the graph was already
+        // fully wired and nothing changed — which is the common case,
+        // since _renderInPlace() calls this method on every single
+        // render, including ones a caller just went out of its way to
+        // silently prewarm (see NodeCanvas._prewarmSourceForCurrentGraph).
+        // That blanket null was discarding the prewarmed compile a moment
+        // after it landed, forcing the same expensive recompile to happen
+        // AGAIN on the very frame the user was watching — confirmed via
+        // window.__cacheTrace-style instrumentation: the two back-to-back
+        // compiles were proven byte-for-byte IDENTICAL source, meaning the
+        // second compile was pure waste, not a correctness necessity.
+        let graphMutated = false;
+
         if (this._pendingOutputParams) {
             Object.entries(this._pendingOutputParams).forEach(([k, v]) => {
+                if (outNode.params[k] !== v) graphMutated = true;
                 graph.updateNodeParam(outNode.id, k, v);
             });
         }
@@ -4922,7 +5508,7 @@ function _isConvexPolygon(vertices) {
             const srcOutgoing = graph.getOutgoingEdges(edge.fromNode, srcPort) || [];
             const hasNonOutputConsumer = srcOutgoing.some(e => e.toNode !== outNode.id);
             if (hasNonOutputConsumer) {
-                try { graph.removeEdge(edge.id); } catch(_) {}
+                try { graph.removeEdge(edge.id); graphMutated = true; } catch(_) {}
             }
         });
 
@@ -4940,14 +5526,26 @@ function _isConvexPolygon(vertices) {
 
             try {
                 const newEdge = graph.addEdge(id, outPort, outNode.id, 'sdf');
-                if (newEdge) newEdge.autoWired = true;
+                if (newEdge) { newEdge.autoWired = true; graphMutated = true; }
             } catch(_) {
                 // Edge already exists or graph validation rejected it — safe to ignore
             }
         });
 
-        this.sceneManager._lastGLSLSource     = null;
-        this.sceneManager._lastRayMarchSource = null;
+        // Only invalidate the shader caches when something ACTUALLY
+        // changed in this call — an output param, a pruned stale edge, or
+        // a newly auto-wired edge. When the graph was already fully wired
+        // (the overwhelmingly common case — this method runs on every
+        // single render), leave the caches alone so generate()'s own
+        // source-text diff in _renderRayMarch()/_renderGLSL() gets to do
+        // its job: skip recompiling when nothing actually changed. The
+        // evaluator cache is still always invalidated below — that's a
+        // separate, cheap, per-node value cache with no compile cost, so
+        // there's no equivalent reason to guard it.
+        if (graphMutated) {
+            this.sceneManager._lastGLSLSource     = null;
+            this.sceneManager._lastRayMarchSource = null;
+        }
         this.sceneManager.evaluator.invalidate();
     }
 

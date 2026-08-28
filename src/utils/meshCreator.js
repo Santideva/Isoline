@@ -16,7 +16,7 @@ import { logger } from './logger.js';
  * @param {number} resolution -- number of cells per axis
  * @returns {Array<Array<{x:number,y:number}>>} array of contour loops
  */
-export function marchingSquares(sdfFn, bounds, resolution = 100) {
+export function marchingSquares(sdfFn, bounds, resolution = 100, time = 0) {
   console.trace('marchingSquares called from:');
   logger.info(`Starting marching squares with resolution: ${resolution}`);
   logger.debug(`Bounds: [${bounds.join(', ')}]`);
@@ -36,7 +36,12 @@ export function marchingSquares(sdfFn, bounds, resolution = 100) {
     const y = ymin + j * dy;
     for (let i = 0; i <= resolution; i++) {
       const x = xmin + i * dx;
-      const value = sdfFn({ x, y });
+      // FIX: pass the real evaluator time through explicitly. Without this,
+      // any node whose animation reads `t` from the closure's own runtime
+      // argument (noiseDisplaceNode) silently evaluated at t=0 on every CPU
+      // 2D render, regardless of the actual clock — permanently frozen at
+      // its startup pattern, out of sync with GLSL/Ray March.
+      const value = sdfFn({ x, y }, [], time);
       
       // Track min/max for debugging
       minSDF = Math.min(minSDF, value);
@@ -737,16 +742,21 @@ export function createSDFMesh(sdfObject, bounds, options = {}) {
   const resolution = options.resolution || 32;
   const wireframe = options.wireframe !== undefined ? options.wireframe : false;
   const isoLevel = options.isoLevel !== undefined ? options.isoLevel : 0;
+  // FIX: real evaluator time, same bug shape as marchingSquares — see that
+  // function's matching comment. Without this, any node animated via its
+  // closure's runtime `t` argument (noiseDisplaceNode) was silently frozen
+  // at t=0 in the "Surface (3D)" CPU render mode.
+  const time = options.time !== undefined ? options.time : 0;
   
   // Create SDF function wrapper
   const sdfFn = (pt) => {
     // Use the object's computeSDF method
     if (sdfObject && typeof sdfObject.computeSDF === 'function') {
-      return sdfObject.computeSDF(pt);
+      return sdfObject.computeSDF(pt, [], time);
     }
     // Or use a direct function
     else if (typeof sdfObject === 'function') {
-      return sdfObject(pt);
+      return sdfObject(pt, [], time);
     }
     
     return Infinity;

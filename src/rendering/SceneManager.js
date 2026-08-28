@@ -23,8 +23,7 @@ import { computeWorldBounds2D, computeWorldBounds3D, applyForwardTransform3D, ap
 import { raymarchToSurface, fibonacciSphereSamples, epsilonForScale, computeLocalFrame, snapToNearestSurface, computeNormal3D, computePrincipalCurvatures3D, computeShapeOperator2x2 } from "../utils/differentialGeometry.js";
 import { OrbitGenerators, sphericalToDir } from "./orbitGenerators.js";
 import { buildSurfaceGraph, dijkstraGeodesic, curvatureFlood, bakeGeodesicSamples, bakeCurvatureFloodSamples } from "../utils/surfaceGraph.js";
-import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, createEmptyMask, maskHasContent, computeMaskDomeRadius } from "../utils/surfaceMask.js";
-
+import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, createEmptyMask, maskHasContent, computeMaskDomeRadius, computeAdaptiveMaskCap, computeTotalArcLength, arcLengthOfPoints } from "../utils/surfaceMask.js";
 
 export class SceneManager {
   constructor(mountElement) {
@@ -608,6 +607,16 @@ export class SceneManager {
     this._rafHandle = requestAnimationFrame(() => this._loop());
 
     const currentTime = (performance.now() - this._startTime) / 1000.0;
+
+    // Stashed so any click handler (e.g. Freeze) that fires BETWEEN
+    // animation frames can read exactly the time value that produced the
+    // most recently DRAWN frame, instead of sampling a fresh
+    // performance.now() at click-time. Those two can differ by however
+    // long the user's click lands after the last frame was drawn — small
+    // normally, but the visible "jump" on Freeze came from exactly this
+    // gap: the frozen value was computed from a slightly later time than
+    // what the user was actually looking at when they clicked.
+    this._lastRenderedTime = currentTime;
 
     // Drive the evaluator's time — only temporal nodes lose their cache.
     this.evaluator.setTime(currentTime);
@@ -1953,7 +1962,7 @@ export class SceneManager {
    *   strokeBreaks, to be extended with a new break for this stroke.
    * @returns {boolean} true if the bake succeeded and the mask was updated.
    */
-  bakeGeodesicMaskForNode(nodeId, rawStrokeSamplesLocal, priorCommittedSamplesLocal = [], priorStrokeBreaks = []) {
+    bakeGeodesicMaskForNode(nodeId, rawStrokeSamplesLocal, priorCommittedSamplesLocal = [], priorStrokeBreaks = [], priorStrokeLengths = []) {
     const fn = this._isolatedSDF(nodeId); // world-space-in
     if (!fn || !rawStrokeSamplesLocal || rawStrokeSamplesLocal.length === 0) return false;
 
@@ -1961,10 +1970,6 @@ export class SceneManager {
     if (!node) return false;
     const t = node.transform;
 
-    // Smooth (moving average) the raw path's WORLD positions if long
-    // enough to meaningfully smooth, then re-snap every point back onto
-    // the TRUE host surface and recompute its local frame there —
-    // averaging alone can drift a point slightly off-surface.
     const rawWorld = rawStrokeSamplesLocal.map(s => applyForwardTransform3D(s, t));
     const worldPath = rawWorld.length >= 3 ? this._movingAverage(rawWorld, 2) : rawWorld;
     const thisStrokeLocal = this._snapPointsToSurface(fn, worldPath, t);
@@ -1975,11 +1980,26 @@ export class SceneManager {
       ? [...priorStrokeBreaks, priorCommittedSamplesLocal.length]
       : [...priorStrokeBreaks];
 
-    const decimated = decimateOrderedPath(mergedSamples, mergedBreaks, MAX_MASK_SAMPLES);
+    // TRUE arc length of THIS stroke, measured ONCE, right now, while it
+    // is still at full/raw painted resolution. Every OLDER stroke's
+    // length is carried through from priorStrokeLengths UNCHANGED, never
+    // recomputed from priorCommittedSamplesLocal (which may already be
+    // decimated from an earlier bake) — see arcLengthOfPoints' and
+    // decimateOrderedPath's comments in surfaceMask.js for why
+    // recomputing there was the actual root cause of strokes thinning
+    // further with every additional stroke painted.
+    const newStrokeLength = arcLengthOfPoints(thisStrokeLocal);
+    const mergedStrokeLengths = [...priorStrokeLengths, newStrokeLength];
+
+    const strokeCount = mergedBreaks.length + 1;
+    const totalArcLength = mergedStrokeLengths.reduce((a, b) => a + (isFinite(b) ? b : 0), 0);
+    const adaptiveCap = computeAdaptiveMaskCap(totalArcLength, strokeCount);
+    const decimated = decimateOrderedPath(mergedSamples, mergedBreaks, adaptiveCap, mergedStrokeLengths);
 
     stateStore.nodeGraph.updateNodeMask(nodeId, 'mode', 'geodesic');
     stateStore.nodeGraph.updateNodeMask(nodeId, 'samples', decimated.samples);
     stateStore.nodeGraph.updateNodeMask(nodeId, 'strokeBreaks', decimated.strokeBreaks);
+    stateStore.nodeGraph.updateNodeMask(nodeId, 'strokeLengths', decimated.strokeLengths);
     stateStore.nodeGraph.updateNodeMask(nodeId, 'enabled', true);
     return true;
   }
@@ -2171,10 +2191,17 @@ export class SceneManager {
       sdfFn = rootSDF || (schur ? (pt => schur.computeSDF(pt)) : () => Infinity);
     }
 
+    // Real current time, threaded into the CPU 2D sampling calls below —
+    // see meshCreator.marchingSquares' matching comment for why this
+    // matters (any node animated via its closure's runtime `t` argument,
+    // e.g. noiseDisplaceNode, was silently frozen at t=0 in this render
+    // path without it).
+    const renderTime = (performance.now() - this._startTime) / 1000;
+
     switch (method) {
       case "contours (2D)": {
         const loops = meshCreator.marchingSquares(
-          sdfFn, bounds2D, safeResolution
+          sdfFn, bounds2D, safeResolution, renderTime
         );
         const geometry = meshCreator.buildLineSegments(loops);
         return new THREE.LineSegments(
@@ -2184,13 +2211,13 @@ export class SceneManager {
       }
       case "fill (2D)": {
         const loops = meshCreator.marchingSquares(
-          sdfFn, bounds2D, safeResolution
+          sdfFn, bounds2D, safeResolution, renderTime
         );
         return meshCreator.createContourMesh(loops);
       }
       case "arcs": {
         const loops = meshCreator.marchingSquares(
-          sdfFn, bounds2D, safeResolution
+          sdfFn, bounds2D, safeResolution, renderTime
         );
         const arcs = meshCreator.fitArcs(loops.flat());
         return meshCreator.createArcObject(arcs, { segments: 64 });
@@ -2202,7 +2229,7 @@ export class SceneManager {
         const meshResolution = Math.min(Math.round(safeResolution / 4), 80);
         return meshCreator.createSDFMesh(
           { computeSDF: sdfFn }, bounds3D,
-          { resolution: meshResolution, wireframe: false, isoLevel: 0 }
+          { resolution: meshResolution, wireframe: false, isoLevel: 0, time: renderTime }
         );
       }
       default:
