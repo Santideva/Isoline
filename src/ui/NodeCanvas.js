@@ -50,7 +50,10 @@
     import { PRESETS } from '../presets/presets.js';
     import * as THREE from 'three';
     import { NODE_TYPES } from '../graph/NodeSpec.js';
+    import { RegionRegistry } from '../graph/RegionRegistry.js';
     import { maskHasContent, computeMaskDomeRadius } from '../utils/surfaceMask.js';
+    import { getAnimationPortal } from '../animation/AnimationPortal.js';
+
 
     // Types that are shown as cards in the canvas
     const TOP_LEVEL_TYPES = new Set([
@@ -142,7 +145,10 @@ function _isConvexPolygon(vertices) {
         // clicked point of its host shape, instead of selecting whatever's
         // under the cursor.
         this._anchorPickMode = null; // { embedNodeId, hostNodeId } | null
-        this._embedRegionVisibleFor = null; // nodeId currently showing its ring, or null
+        // No local "which node's ring is showing" bookkeeping needed —
+        // SceneManager._embedRegionNodeIds (a Set) is the single source
+        // of truth now; query it via sceneManager.isEmbedRegionVisible()
+        // wherever this file used to consult its own singleton mirror.
 
         // Universal surface-paint state (see NodeCard's "Surface Region"
         // section — present on every SDF-producing node card, not just
@@ -601,7 +607,8 @@ function _isConvexPolygon(vertices) {
         ]);
         const _XFORM = new Set([
           'extrude','revolve','tiling','symmetryfold','symmetryorbit',
-          'mobius','noisedisplace','twist','bend','repeat','position3d'
+          'mobius','noisedisplace','twist','bend','repeat','position3d',
+          'ifsblend'
         ]);
         const _BLEND = new Set([
           'schurBlend','rBlend','morphBlend','embedNode'
@@ -711,6 +718,7 @@ function _isConvexPolygon(vertices) {
                 { value: 'symmetryfold',  label: 'Sym. Fold',         hint: 'Mirrors the shape like a kaleidoscope.' },
                 { value: 'symmetryorbit', label: 'Sym. Orbit',        hint: 'Places several copies of the shape in a circle around a center point.', advanced: true },
                 { value: 'mobius',        label: 'Möbius',            hint: 'An experimental, swirling warp. Results can be surprising — just try values and see.', advanced: true },
+                { value: 'ifsblend',      label: 'Fractal Tiling',    hint: 'Folds the shape into itself repeatedly, like a kaleidoscope zoomed into infinity. Experimental — results can be surprising, try values and see.', advanced: true },
                 // Reachable directly here for Advanced-tier users, and via
                 // the Basic-tier "Vary" front door for everyone else.
                 { value: 'noisedisplace', label: 'Noise Disp.',       hint: 'Adds a bumpy, organic texture to the surface.', advanced: true },
@@ -2137,11 +2145,27 @@ function _isConvexPolygon(vertices) {
             this.sceneManager.currentSchur = null;
           }
 
+          // Destroy any RegionRegistry entries tied to this node — a mask
+          // region it owned as a host, an embed frame-field region it
+          // owned as a consumer, or (via regionsForHost) an embed region
+          // some OTHER embedNode created with this node as its host.
+          // See each evaluator's destroyRegionsForNode for the two-case
+          // logic. Must run at delete time, not deferred — see _clearAll's
+          // comment on why stale entries are a real id-reuse hazard, not
+          // just a cosmetic leak, once a scene is later loaded.
+          this.sceneManager.evaluator.destroyRegionsForNode(nodeId);
+          this.sceneManager.glslEvaluator.destroyRegionsForNode(nodeId);
+
+          // Also drop any overlay tracking for this node — safe no-ops
+          // if this id was never shown.
+          this.sceneManager.hideEmbedRegion(nodeId);
+          this.sceneManager.hidePaintPreview(nodeId);
+
           // Invalidate shader caches so the next render reflects the deletion
           this.sceneManager._lastGLSLSource     = null;
           this.sceneManager._lastRayMarchSource = null;
           this.sceneManager.evaluator.invalidate();
-
+                    
           setTimeout(() => {
             this._rebuildCards();
             this._runAutoLayout();
@@ -2230,6 +2254,13 @@ function _isConvexPolygon(vertices) {
                 this.sceneManager._removeFromScene(this.sceneManager.currentSchur);
                 this.sceneManager.currentSchur = null;
             }
+
+            // Same region cleanup as the single-node (right-click) delete
+            // path — see that handler's comment for the two-case logic.
+            this.sceneManager.evaluator.destroyRegionsForNode(nodeId);
+            this.sceneManager.glslEvaluator.destroyRegionsForNode(nodeId);
+            this.sceneManager.hideEmbedRegion(nodeId);
+            this.sceneManager.hidePaintPreview(nodeId);
         });
 
         // Clear selection — the deleted nodes no longer exist
@@ -2602,7 +2633,6 @@ function _isConvexPolygon(vertices) {
             this._rebuildCards(); // refresh the card's anchor sliders
             this._renderInPlace();
             this.sceneManager.showEmbedRegion(embedNodeId);
-            this._embedRegionVisibleFor = embedNodeId;
             this._showToast('Anchor placed. Click the button again to hide the marker.', 2500);
             return;
         }
@@ -2925,17 +2955,16 @@ function _isConvexPolygon(vertices) {
         // embedNode also gets its anchor+region ring shown/hidden in step
         // with its own Transform section, so opening it to check placement
         // shows both the pivot AND the decoration boundary together.
+        // showEmbedRegion/hideEmbedRegion are keyed by nodeId now (see
+        // SceneManager._embedRegionNodeIds), so this can call them
+        // unconditionally — no risk of hiding a DIFFERENT node's ring,
+        // and no local guard needed to prevent it.
         const node = this.stateStore.nodeGraph.nodes.get(nodeId);
         if (node?.type === 'embedNode') {
             if (isOpen) {
                 this.sceneManager.showEmbedRegion(nodeId);
-                this._embedRegionVisibleFor = nodeId;
-            } else if (this._embedRegionVisibleFor === nodeId) {
-                // Only hide if THIS node's ring is the one currently
-                // showing — same singleton-safety fix already applied to
-                // the pivot gizmo elsewhere in this file.
-                this.sceneManager.hideEmbedRegion();
-                this._embedRegionVisibleFor = null;
+            } else {
+                this.sceneManager.hideEmbedRegion(nodeId);
             }
         }
     }
@@ -2957,17 +2986,18 @@ function _isConvexPolygon(vertices) {
         // Currently mid-pick for this exact node — treat as cancel.
         if (this._anchorPickMode?.embedNodeId === embedNodeId) {
             this.sceneManager.clearHighlight(this._anchorPickMode.hostNodeId);
-            this.sceneManager.hideEmbedRegion();
+            this.sceneManager.hideEmbedRegion(embedNodeId);
             this._anchorPickMode = null;
-            this._embedRegionVisibleFor = null;
             this._showToast('Anchor picking cancelled.', 1500);
             return;
         }
         // Ring already showing for this node (a previous placement) and
-        // we're not picking — treat this click as "hide it".
-        if (!this._anchorPickMode && this._embedRegionVisibleFor === embedNodeId) {
-            this.sceneManager.hideEmbedRegion();
-            this._embedRegionVisibleFor = null;
+        // we're not picking — treat this click as "hide it". Queries
+        // SceneManager's own tracking directly (rather than a local
+        // mirror of it) so this can never drift out of sync with what's
+        // actually shown.
+        if (!this._anchorPickMode && this.sceneManager.isEmbedRegionVisible(embedNodeId)) {
+            this.sceneManager.hideEmbedRegion(embedNodeId);
             return;
         }
         if (hostNodeId == null) {
@@ -2977,7 +3007,6 @@ function _isConvexPolygon(vertices) {
         this._anchorPickMode = { embedNodeId, hostNodeId };
         this.sceneManager.highlightNode(hostNodeId, 1e9);
         this.sceneManager.showEmbedRegion(embedNodeId);
-        this._embedRegionVisibleFor = embedNodeId;
         this._showToast('Click a point on the glowing shape to place the decoration. Click the button again to cancel.', 6000);
     }
 
@@ -2990,7 +3019,7 @@ function _isConvexPolygon(vertices) {
     _armPaintBrush(nodeId) {
         if (this._paintBrushMode === nodeId) {
             this.sceneManager.clearHighlight(nodeId);
-            this.sceneManager.hidePaintPreview();
+            this.sceneManager.hidePaintPreview(nodeId);
             this._paintBrushMode = null;
             this._showToast('Paint mode off.', 1200);
             return;
@@ -3006,7 +3035,15 @@ function _isConvexPolygon(vertices) {
             this.sceneManager._renderRayMarch();
         }
         // Only one of {anchor-pick, brush, flood} may be armed at a time.
+        // REGRESSION FIX: with paint-preview now tracked per-node (a Set,
+        // not a shared singleton — see SceneManager.showPaintPreview),
+        // switching FROM flood mode on one node TO brush mode on a
+        // DIFFERENT node no longer implicitly hides the flood node's
+        // preview the way overwriting a single shared field used to.
+        // Explicitly hide it here, or its dots would linger on screen
+        // indefinitely after the tool switch.
         this._anchorPickMode = null;
+        if (this._paintFloodMode !== null) this.sceneManager.hidePaintPreview(this._paintFloodMode);
         this._paintFloodMode = null;
         this._paintBrushMode = nodeId;
         this.sceneManager.highlightNode(nodeId, 1e9);
@@ -3031,7 +3068,7 @@ function _isConvexPolygon(vertices) {
     _armPaintFlood(nodeId) {
         if (this._paintFloodMode === nodeId) {
             this.sceneManager.clearHighlight(nodeId);
-            this.sceneManager.hidePaintPreview();
+            this.sceneManager.hidePaintPreview(nodeId);
             this._paintFloodMode = null;
             this._showToast('Flood select off.', 1200);
             return;
@@ -3044,7 +3081,10 @@ function _isConvexPolygon(vertices) {
             this._renderModeBtn.textContent = '▣ Marching Squares';
             this.sceneManager._renderRayMarch();
         }
+        // See _armPaintBrush's identical comment — same regression fix,
+        // mirrored for the flood→brush direction.
         this._anchorPickMode = null;
+        if (this._paintBrushMode !== null) this.sceneManager.hidePaintPreview(this._paintBrushMode);
         this._paintBrushMode = null;
         this._paintFloodMode = nodeId;
         this.sceneManager.highlightNode(nodeId, 1e9);
@@ -3672,6 +3712,27 @@ function _isConvexPolygon(vertices) {
         // 3. Wipe the entire stateStore in place so graph references survive
         this.stateStore.clear();
 
+        // 3b. Reset region registries — every node that owned a mask or
+        // embed-frame region is now gone, and node ids are drawn from one
+        // monotonic counter, so the NEXT graph loaded into this session
+        // (Load, Examples) can plausibly reuse an id a destroyed region
+        // still remembers — that's a real correctness hazard (a stale
+        // mask definition silently reattaching to an unrelated new node),
+        // not just a memory leak. Replacing both registries wholesale is
+        // cheaper and less error-prone than walking the now-empty old
+        // graph to destroy entries individually.
+        this.sceneManager.evaluator._regionRegistry = new RegionRegistry();
+        this.sceneManager.evaluator._embedRegionIds = new Map();
+        this.sceneManager.glslEvaluator._regionRegistry = new RegionRegistry();
+        this.sceneManager.glslEvaluator._embedRegionIds = new Map();
+        this.sceneManager.glslEvaluator._maskRegionIds  = new Map();
+
+        // 3c. Clear overlay tracking too — every node that might have had
+        // its embed ring or paint-preview dots shown is gone.
+        this.sceneManager._embedRegionNodeIds.clear();
+        this.sceneManager._paintPreviewNodeIds.clear();
+        this.sceneManager._embedRegionCache?.clear();
+
         // 4. Keep evaluators pointed at the live graph object
         this.sceneManager.evaluator.graph = this.stateStore.nodeGraph;
         this.sceneManager.evaluator.invalidate();
@@ -3799,10 +3860,11 @@ function _isConvexPolygon(vertices) {
       const LINEAR_XFORM = new Set([
         'noiseDisplaceNode','twistNode','bendNode',
         'repeatNode','tilingNode','symmetryFoldNode','symmetryOrbitNode','mobiusNode',
+        'ifsBlend',
       ]);
       const MERGE_TYPES = new Set([
         'schurBlend','rBlend','morphBlend','embedNode',
-        'rUnion','rIntersection','rDifference','ifsBlend'
+        'rUnion','rIntersection','rDifference'
       ]);
 
       const findChainTail = (startId) => {
@@ -4069,175 +4131,66 @@ function _isConvexPolygon(vertices) {
     }
 
     /**
-     * Toggle Freeze / Explore for a Vary-created node (sinusoidalMapper,
-     * morphBlend, noiseDisplaceNode). This is a STOPGAP UI — a temporary
-     * button living directly on the node's own card until the proper
-     * Explore/Freeze interaction (per-node scrub control, camera attention
-     * on freeze) is built as part of the presentation/sidebar work.
-     *
-     * Freeze: reads whatever value the node's animated formula is CURRENTLY
-     * producing (at the evaluator's current time), writes that exact value
-     * into the node's own static param, and sets animated='no'. This makes
-     * the frozen geometry identical to what was on screen the instant
-     * before freezing — no jump, no re-evaluation surprise.
-     *
-     * Explore: flips animated back to 'yes'. KNOWN LIMITATION: for
-     * sinusoidalMapper and morphBlend, resuming does not perfectly continue
-     * from the frozen moment — both nodes' animated formulas are written in
-     * terms of ABSOLUTE evaluator time rather than an offset from where
-     * they were frozen (morphBlend's animated branch ignores the stored
-     * 't' entirely; sinusoidalMapper's adds a fresh sin(time*speed) term on
-     * top of the frozen phase), so there can be a visible jump when
-     * exploration resumes. This is exactly the "continuity" territory we
-     * deferred — "afforded the ability to choose a starting position" was
-     * explicitly left as a future enhancement in the Vary Explore/Freeze
-     * design discussion. noiseDisplaceNode does not have this problem: its
-     * frozenOffset is ADDITIVE (see NodeEvaluator.js/GLSLEvaluator.js), so
-     * resuming naturally continues from the frozen state with no jump.
+     * Toggle Freeze / Explore for an animatable node, via the
+     * AnimationPortal contract (src/animation/AnimationPortal.js). This
+     * method no longer knows how any specific node type animates — it
+     * knows only that a portal exists (or doesn't) for node.type, and
+     * asks IT for the params patch. Adding a new animatable node type
+     * (a future animated tiling/symmetry parameter, curvature-driven
+     * deformation, etc.) requires ZERO changes here; it only needs its
+     * own portal registered in AnimationPortal.js.
      *
      * Also triggers a timestamped autosave and offers STL export via a
-     * toast — freezing is the first point at which this node's contribution
-     * to the scene is guaranteed reproducible regardless of when export is
-     * actually clicked (see _showFreezeExportToast).
+     * toast on Freeze — freezing is the first point at which this node's
+     * contribution to the scene is guaranteed reproducible regardless of
+     * when export is actually clicked (see _showFreezeExportToast).
      */
     _toggleFreezeVaryNode(nodeId) {
         const graph = this.stateStore.nodeGraph;
         const node = graph.nodes.get(nodeId);
         if (!node) return;
 
+        const portal = getAnimationPortal(node.type);
+        if (!portal) return; // not a registered animatable type
+
         const isAnimated = node.params.animated === 'yes';
         this._undo.snapshot();
 
-        if (isAnimated) {
-            // ── FREEZE ────────────────────────────────────────────────────
-            // Use the time value that produced the LAST FRAME ACTUALLY
-            // DRAWN (see SceneManager._loop()'s _lastRenderedTime), not a
-            // fresh performance.now() sample taken here. The animation
-            // loop can advance several frames between "the frame the user
-            // saw and decided to click on" and "this handler actually
-            // running" — sampling fresh time here silently freezes a LATER
-            // moment than what was on screen, which is what produced the
-            // visible jump at the end of the freeze pause. evaluator._time
-            // is a safe fallback for the (essentially theoretical) case
-            // where this fires before the loop has rendered a first frame.
-            const time = this.sceneManager._lastRenderedTime ?? (this.sceneManager.evaluator._time ?? 0);
+        // Use the time value that produced the LAST FRAME ACTUALLY DRAWN
+        // (see SceneManager._loop()'s _lastRenderedTime), not a fresh
+        // performance.now() sample taken here — the animation loop can
+        // advance several frames between "the frame the user saw and
+        // decided to click on" and "this handler actually running".
+        // evaluator._time is a safe fallback for the (essentially
+        // theoretical) case where this fires before the loop has rendered
+        // a first frame.
+        const time = this.sceneManager._lastRenderedTime ?? (this.sceneManager.evaluator._time ?? 0);
 
-            if (node.type === 'sinusoidalMapper') {
-                const speed = node.params.speed ?? 0.8;
-                const currentPhase = (node.params.c ?? 0) + Math.sin(time * speed) * Math.PI;
-                graph.updateNodeParam(nodeId, 'c', currentPhase);
-            } else if (node.type === 'morphBlend') {
-                const speed = node.params.speed ?? 0.8;
-                // FIX: include the currently-accumulated morphPhaseOffset —
-                // the live formula is angle = t*speed + morphPhaseOffset, so
-                // omitting it here was correct only on the very FIRST freeze
-                // (offset defaults to 0) and produced a real jump on every
-                // freeze after an Explore had already set a nonzero offset.
-                const frozenAngle = time * speed + (node.params.morphPhaseOffset ?? 0);
-                const currentT = (Math.sin(frozenAngle) + 1) / 2;
-                graph.updateNodeParam(nodeId, 't', currentT);
-                // Persist the ANGLE itself (not just its sine) so Explore
-                // below can reconstruct exact VELOCITY, not just position —
-                // see the Explore branch's matching comment.
-                graph.updateNodeParam(nodeId, 'frozenAngle', frozenAngle);
-            } else if (node.type === 'noiseDisplaceNode') {
-                const speed = node.params.speed ?? 0.4;
-                // FIX: subtract resumedAtTime — same bug shape as morphBlend
-                // above. The live formula is frozenOffset + (t - resumedAtTime)*speed;
-                // using time*speed unqualified only matched it on the very
-                // first freeze, when resumedAtTime still defaulted to 0.
-                const resumedAtTime = node.params.resumedAtTime ?? 0;
-                const currentOffset = (node.params.frozenOffset ?? 0) + (time - resumedAtTime) * speed;
-                graph.updateNodeParam(nodeId, 'frozenOffset', currentOffset);
-            } else {
-                return; // not a recognized Vary-animatable type
-            }
+        const patch = isAnimated ? portal.freeze(node.params, time) : portal.resume(node.params, time);
+        Object.entries(patch).forEach(([key, value]) => {
+            graph.updateNodeParam(nodeId, key, value);
+        });
 
-            graph.updateNodeParam(nodeId, 'animated', 'no');
-            // Prewarm BEFORE the visible render call below. Freezing flips
-            // this node's animated-ternary in the generated GLSL (the live
-            // uTime term disappears from its formula), which is a genuine
-            // shader SOURCE TEXT change — unlike ordinary param tweaks
-            // (depth, regionSize, etc.) which are uniform-only and never
-            // recompile. Measured cost: ~260ms blocking compile on this
-            // machine. Left reactive, that compile happens on the very
-            // frame the user is watching transition from animated to
-            // frozen — a quarter-second stall that reads as a jerky
-            // "snap" right at the click. Compiling it here, silently,
-            // means the expensive part is already done by the time
-            // _renderInPlace() below runs the frame the user actually
-            // sees. Same technique used earlier for the paint-mask
-            // recompile-storm fix.
-            this._prewarmSourceForCurrentGraph();
-        } else {
-            // ── EXPLORE (resume) ─────────────────────────────────────────
-            // Same reasoning as the Freeze branch above — anchor to the
-            // last actually-drawn frame's time, not a fresh sample.
-            const time = this.sceneManager._lastRenderedTime ?? (this.sceneManager.evaluator._time ?? 0);
+        // Prewarm BEFORE the visible render call below. Freezing/resuming
+        // flips this node's animated-ternary in the generated GLSL — a
+        // genuine shader SOURCE TEXT change, unlike ordinary param tweaks
+        // (depth, regionSize, etc.) which are uniform-only and never
+        // recompile. Measured cost: ~260ms blocking compile on this
+        // machine. Left reactive, that compile happens on the very frame
+        // the user is watching transition — a quarter-second stall that
+        // reads as a jerky "snap" right at the click. Compiling it here,
+        // silently, means the expensive part is already done by the time
+        // _renderInPlace() below runs the frame the user actually sees.
+        this._prewarmSourceForCurrentGraph();
 
-            if (node.type === 'noiseDisplaceNode') {
-                // Record the ABSOLUTE time we resumed at. The live formula
-                // (see NodeEvaluator.js/GLSLEvaluator.js) subtracts this back
-                // out, so the animated term starts at exactly zero on the
-                // frame Explore is clicked, then grows from there — a true
-                // continuation from frozenOffset, not a jump to
-                // frozenOffset + (whatever the absolute clock happens to
-                // read right now).
-                graph.updateNodeParam(nodeId, 'resumedAtTime', time);
-            } else if (node.type === 'sinusoidalMapper') {
-                // sinusoidalMapper's animated phase is c + sin(time*speed)*π
-                // — an ABSOLUTE-time formula, not additive like noise's
-                // offset. To resume without a jump, solve for a NEW static
-                // 'c' such that the animated formula evaluates to the
-                // FROZEN phase at the exact moment Explore is clicked:
-                //   frozenPhase = newC + sin(time*speed)*π
-                //   newC = frozenPhase - sin(time*speed)*π
-                // From that instant onward the oscillation continues
-                // naturally, since the live term is once again being added
-                // on top of a correctly-anchored base.
-                const speed = node.params.speed ?? 0.8;
-                const frozenPhase = node.params.c ?? 0;
-                const newC = frozenPhase - Math.sin(time * speed) * Math.PI;
-                graph.updateNodeParam(nodeId, 'c', newC);
-            } else if (node.type === 'morphBlend') {
-                // FIX: reconstruct from the stored ANGLE (set by the Freeze
-                // branch above), not by re-deriving one via Math.asin.
-                // asin always returns the ascending branch — if the shape
-                // was actually frozen while descending, the old code always
-                // resumed as if ascending, producing a visible direction
-                // reversal (a velocity discontinuity, distinct from a
-                // position jump) the instant Explore was clicked. Reading
-                // the angle we ourselves stored at Freeze time is exact in
-                // both position AND velocity, with no branch ambiguity.
-                const speed = node.params.speed ?? 0.8;
-                const frozenAngle = node.params.frozenAngle ?? 0;
-                const phaseOffset = frozenAngle - time * speed;
-                graph.updateNodeParam(nodeId, 'morphPhaseOffset', phaseOffset);
-            }
-
-            graph.updateNodeParam(nodeId, 'animated', 'yes');
-            // Symmetric with the Freeze branch above: flipping animated
-            // back to 'yes' is the SAME kind of genuine source-text change
-            // (the ternary swings back to including the live time term),
-            // so it deserves the same silent-prewarm treatment rather than
-            // risking its own visible stall on resume.
-            this._prewarmSourceForCurrentGraph();
-        }
-
-        // Deliberately NOT nulling _lastGLSLSource/_lastRayMarchSource here.
-        // Both the Freeze and Explore branches above already call
-        // _prewarmSourceForCurrentGraph(), which compiles the POST-change
-        // shader and sets these cache keys to match it — exactly so that
-        // the _renderInPlace() call below hits a cache HIT and skips
-        // recompiling on the visible frame. Nulling them here unconditionally
-        // (the original code did this) discarded that work immediately
-        // after it ran, forcing the SAME ~260ms compile to happen a SECOND
-        // time — now on the frame the user is actually watching, which is
-        // the actual mechanism behind the jerky "snap" at freeze. generate()
-        // already diffs source text on every call and recompiles correctly
-        // on its own whenever something genuinely changed that the prewarm
-        // didn't anticipate — this blanket null was never load-bearing for
-        // correctness, only harmful here.
+        // Deliberately NOT nulling _lastGLSLSource/_lastRayMarchSource
+        // here — the prewarm call above already compiled the POST-change
+        // shader and set those cache keys to match it, precisely so the
+        // _renderInPlace() call below hits a cache HIT instead of paying
+        // the same ~260ms compile a second time on the visible frame.
+        // generate() already diffs source text on every call and
+        // recompiles correctly on its own whenever something genuinely
+        // changed that the prewarm didn't anticipate.
         this.sceneManager.evaluator.invalidate();
         this._rebuildCards();
         this._renderInPlace();
@@ -4539,6 +4492,7 @@ function _isConvexPolygon(vertices) {
       symmetryfold:  { type: 'symmetryFoldNode',  params: { folds:6, centerX:0, centerY:0, rotation:0, reflectX:'no', reflectY:'no' } },
       symmetryorbit: { type: 'symmetryOrbitNode', params: { folds:6, centerX:0, centerY:0, rotation:0, reflectX:'no', combiner:'min', smoothness:8 } },
       mobius:        { type: 'mobiusNode',        params: { aRe:1, aIm:0, bRe:0, bIm:0, cRe:0, cIm:0, dRe:1, dIm:0 } },
+      ifsblend:      { type: 'ifsBlend',          params: { transformMode: 'affine' } },
       noisedisplace: { type: 'noiseDisplaceNode', params: { amplitude:0.3, frequency:3, animated:'no' } },
       twist:         { type: 'twistNode',         params: { strength:1.0 } },
       bend:          { type: 'bendNode',          params: { strength:0.5 } },

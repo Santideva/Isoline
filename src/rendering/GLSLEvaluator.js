@@ -132,7 +132,9 @@ export class GLSLEvaluator {
     // node id (the mask lives on the host, not on any one consumer of
     // it). See _resolveMaskGlslTier: only grows at a paint commit, never
     // mid-drag, so live dragging never forces an array-size recompile.
-    this._maskTierCache = new Map();
+    // Backed by RegionRegistry as of Step 2 — see _getOrCreateMaskRegion
+    // and destroyRegionsForNode below.
+    this._maskRegionIds = new Map(); // hostNodeId → regionId
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
@@ -356,6 +358,11 @@ float sceneSDF(vec2 p) {
       }
       return false;
     }
+
+    // ifsBlend in fold3d mode always emits float fn(vec3 p) regardless of
+    // input dimensionality — the 3D octant fold touches Z unconditionally.
+    // affine/fold2d modes are unaffected and remain in PASSTHROUGH below.
+    if (node.type === 'ifsBlend' && node.params.transformMode === 'fold3d') return true;
 
     // twistNode, bendNode, and transform3DNode always emit float fn(vec3 p)
     // regardless of input — their GLSL templates are inherently 3D
@@ -702,8 +709,20 @@ float ${fn}(float d) { return d; }`;
       return this._fallback3D(fn, node.id, 'embedNode requires a 3D guest when one is connected');
     }
 
-    const useMaskFrames = !!(hostNode && maskHasContent(hostNode.mask));
-    const isPaintMaskGLSL = useMaskFrames && hostNode.mask.mode !== 'curvatureFlood';
+    // Step 5 — resolve WHICH mask this embed reads: the host's single
+    // default paint mask (regionId 0, unchanged legacy behavior), or one
+    // of the host's ADDITIONAL named regions (see NodeGraph.addRegion).
+    // Every subsequent `hostNode.mask` reference in this function now
+    // goes through `targetMask` instead.
+    const targetMask = node.params.regionId > 0
+      ? (hostNode?.regions?.find(r => r.id === node.params.regionId) ?? null)
+      : hostNode?.mask;
+    const maskCacheKey = node.params.regionId > 0
+      ? `${hostNode?.id}:region:${node.params.regionId}`
+      : hostNode?.id;
+
+    const useMaskFrames = !!(hostNode && maskHasContent(targetMask));
+    const isPaintMaskGLSL = useMaskFrames && targetMask.mode !== 'curvatureFlood';
 
     const hostIsTiling = hostNode && hostNode.type === 'tilingNode';
     const tilingFoldGLSL = hostIsTiling ? this._buildTilingFoldGLSL(hostNode) : null;
@@ -717,7 +736,7 @@ float ${fn}(vec3 p) {
 }`;
       }
 
-      const maskDistFnName = this._maskDistanceGLSL(hostNode);
+      const maskDistFnName = this._maskDistanceGLSL(hostNode, targetMask, maskCacheKey);
       const opStroke = p.operation ?? 'emboss';
       const wStroke = this._uniformFloat(node, 'embedStrokeWidth', Math.max(p.width ?? 0.06, 1e-4));
       const dStroke = this._uniformFloat(node, 'embedDepth', Math.max(p.depth ?? 0.08, 1e-4));
@@ -765,8 +784,8 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
     // function UNCONDITIONALLY regardless of mode — the actual cause of
     // the CPU-says-no-effect / GPU-shows-an-effect divergence measured by
     // window.__torusDiag.inspectEmbed(). Matched to CPU's behavior here.
-    const embedMaskFnName = (useMaskFrames && hostNode.mask.mode !== 'curvatureFlood')
-      ? this._maskFieldGLSL(hostNode)
+    const embedMaskFnName = (useMaskFrames && targetMask.mode !== 'curvatureFlood')
+      ? this._maskFieldGLSL(hostNode, targetMask, maskCacheKey)
       : null;
 
     const op = p.operation ?? 'emboss';
@@ -778,16 +797,16 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
     let maskFootprintRadius = 0;
     if (useMaskFrames) {
       let mcx = 0, mcy = 0, mcz = 0;
-      hostNode.mask.samples.forEach(s => { mcx += s.x; mcy += s.y; mcz += s.z; });
-      const sN = hostNode.mask.samples.length || 1;
+      targetMask.samples.forEach(s => { mcx += s.x; mcy += s.y; mcz += s.z; });
+      const sN = targetMask.samples.length || 1;
       mcx /= sN; mcy /= sN; mcz /= sN;
       let maxDist = 0;
-      hostNode.mask.samples.forEach(s => {
+      targetMask.samples.forEach(s => {
         const dx = s.x - mcx, dy = s.y - mcy, dz = s.z - mcz;
         const d = Math.sqrt(dx*dx + dy*dy + dz*dz);
         if (d > maxDist) maxDist = d;
       });
-      const domePad = computeMaskDomeRadius(hostNode.mask.samples, hostNode.mask.falloffRadius);
+      const domePad = computeMaskDomeRadius(targetMask.samples, targetMask.falloffRadius);
       const hostScale = Math.abs(hostNode.transform?.scale ?? 1);
       maskFootprintRadius = (maxDist + domePad) * (hostScale > 1e-6 ? hostScale : 1);
     }
@@ -797,7 +816,7 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
       // Kept in sync with MAX_EMBED_FRAMES above — requesting more frames
       // here than the GLSL unroll below can hold would just have the
       // extras silently discarded by the fixed-slot loop.
-      const rawFrames = deriveEmbedFramesFromMask(hostNode.mask, 3);
+      const rawFrames = deriveEmbedFramesFromMask(targetMask, 3);
       const hostTransform = hostNode.transform;
       frames = (hostTransform && !isIdentityTransform(hostTransform))
         ? rawFrames.map(f => _transformFrameToHostParentSpaceGLSL(f, hostTransform))
@@ -815,7 +834,7 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
 
     let rs;
     if (useMaskFrames) {
-      const userScale = hostNode.mask.mode === 'curvatureFlood'
+      const userScale = targetMask.mode === 'curvatureFlood'
         ? Math.max(p.regionSize ?? 1.0, 0.05)
         : 1;
       rs = this._uniformFloat(node, 'embedRegionSize', Math.max(maskFootprintRadius * userScale, 1e-4));
@@ -1011,49 +1030,64 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
    * flood actually COMMITS (mode becomes 'geodesic' or 'curvatureFlood')
    * does this recompute and possibly grow the tier.
    */
-  _resolveMaskGlslTier(node) {
-    if (node.mask?.mode === 'euclidean') {
-      return this._maskTierCache.get(node.id) ?? GLSL_MASK_TIERS[0];
+  _resolveMaskGlslTier(hostNode, mask = hostNode.mask, cacheKey = hostNode.id) {
+    const regionId = this._getOrCreateMaskRegion(hostNode.id, cacheKey);
+    const region = this._regionRegistry.getRegion(regionId);
+
+    if (mask?.mode === 'euclidean') {
+      return region.derived.get('tier') ?? GLSL_MASK_TIERS[0];
     }
-    const desired = estimateDesiredMaskSampleCount(
-      computeTotalArcLength(node.mask.samples, node.mask.strokeBreaks, node.mask.strokeLengths),
-      (node.mask.strokeBreaks?.length ?? 0) + 1
-    );
-    const maxTier = GLSL_MASK_TIERS[GLSL_MASK_TIERS.length - 1];
-    const tier = GLSL_MASK_TIERS.find(t => t >= desired) ?? maxTier;
-    this._maskTierCache.set(node.id, tier);
-    return tier;
+
+    region.setDefinition({
+      mode: mask.mode,
+      sampleCount: mask.samples?.length ?? 0,
+      strokeBreaks: mask.strokeBreaks,
+      strokeLengths: mask.strokeLengths,
+    });
+
+    return this._regionRegistry.getOrCompute(regionId, 'tier', null, () => {
+      const desired = estimateDesiredMaskSampleCount(
+        computeTotalArcLength(mask.samples, mask.strokeBreaks, mask.strokeLengths),
+        (mask.strokeBreaks?.length ?? 0) + 1
+      );
+      const maxTier = GLSL_MASK_TIERS[GLSL_MASK_TIERS.length - 1];
+      return GLSL_MASK_TIERS.find(t => t >= desired) ?? maxTier;
+    });
   }
 
-  _maskFieldGLSL(node) {
-    if (!maskHasContent(node?.mask)) {
+  _maskFieldGLSL(hostNode, mask = hostNode.mask, cacheKey = hostNode.id) {
+    if (!maskHasContent(mask)) {
       return null;
     }
-    if (this._maskFnCache.has(node.id)) return this._maskFnCache.get(node.id);
+    if (this._maskFnCache.has(cacheKey)) return this._maskFnCache.get(cacheKey);
 
-    const fn = `mask_${node.id}`;
-    this._maskFnCache.set(node.id, fn);
+    // Sanitized once — used for EVERY generated GLSL identifier below
+    // (function name + all uniform names), so two regions on the SAME
+    // host (cacheKey differing per region) never collide on a GLSL name.
+    // The default single-mask case (cacheKey === hostNode.id, unchanged
+    // from before Step 5) produces byte-identical names to every scene
+    // that predates multi-region support.
+    const safeKey = String(cacheKey).replace(/[^a-zA-Z0-9_]/g, '_');
+    const uniformOwner = { id: safeKey };
 
-    const GLSL_MASK_CAP = this._resolveMaskGlslTier(node);
-    // Paint modes ('euclidean'/'geodesic') are an ORDERED PATH and need
-    // order-preserving decimation; 'curvatureFlood' is an unordered
-    // cloud and uses farthest-point decimation as before. Mixing these
-    // up would either scramble a stroke's connectivity or waste spread
-    // on a flood that doesn't need it.
-    const isPath = node.mask.mode !== 'curvatureFlood';
+    const fn = `mask_${safeKey}`;
+    this._maskFnCache.set(cacheKey, fn);
+
+    const GLSL_MASK_CAP = this._resolveMaskGlslTier(hostNode, mask, cacheKey);
+    const isPath = mask.mode !== 'curvatureFlood';
 
     let samples, strokeBreaksDecimated;
     if (isPath) {
-      const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP, node.mask.strokeLengths);
+      const decimated = decimateOrderedPath(mask.samples, mask.strokeBreaks, GLSL_MASK_CAP, mask.strokeLengths);
       samples = decimated.samples;
       strokeBreaksDecimated = decimated.strokeBreaks;
     } else {
-      samples = decimateSamples(node.mask.samples, GLSL_MASK_CAP);
+      samples = decimateSamples(mask.samples, GLSL_MASK_CAP);
       strokeBreaksDecimated = [];
     }
 
-    const radius  = this._uniformFloat(node, 'maskRadius',  computeMaskDomeRadius(samples, node.mask.falloffRadius));
-    const nThresh = this._uniformFloat(node, 'maskNThresh', 1 - (node.mask.normalThreshold ?? -1));
+    const radius  = this._uniformFloat(uniformOwner, 'maskRadius',  computeMaskDomeRadius(samples, mask.falloffRadius));
+    const nThresh = this._uniformFloat(uniformOwner, 'maskNThresh', 1 - (mask.normalThreshold ?? -1));
 
     if (samples.length === 0) {
       this._maskFnDecls.push(`// mask ${fn} (empty)\nfloat ${fn}(vec3 p) { return 0.0; }`);
@@ -1068,30 +1102,21 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
       const d = Math.hypot(s.x - bcx, s.y - bcy, s.z - bcz);
       if (d > maxSpread) maxSpread = d;
     });
-    // UNIFORMS, not baked literals — see _uniformFloat's header comment.
-    // These are a cheap early-reject bounding sphere, recomputed from
-    // node.mask.samples on every call. Baking them as GLSL literals meant
-    // every new paint sample during a live drag changed the generated
-    // shader's SOURCE TEXT, forcing a full recompile per mousemove — the
-    // actual cause of the mid-stroke freeze / dropped-sample corruption.
-    // Now only a genuine sample-COUNT change (which alters the unrolled
-    // loop bound) still requires a recompile; moving/adding samples
-    // within that count does not.
-    const boundCx = this._uniformFloat(node, 'maskBoundCx', bcx);
-    const boundCy = this._uniformFloat(node, 'maskBoundCy', bcy);
-    const boundCz = this._uniformFloat(node, 'maskBoundCz', bcz);
-    const boundSpread = this._uniformFloat(node, 'maskBoundSpread', maxSpread);
+    const boundCx = this._uniformFloat(uniformOwner, 'maskBoundCx', bcx);
+    const boundCy = this._uniformFloat(uniformOwner, 'maskBoundCy', bcy);
+    const boundCz = this._uniformFloat(uniformOwner, 'maskBoundCz', bcz);
+    const boundSpread = this._uniformFloat(uniformOwner, 'maskBoundSpread', maxSpread);
 
-    const posName    = `u_${node.id}_maskPos`;
-    const normName   = `u_${node.id}_maskN`;
-    const weightName = `u_${node.id}_maskW`;
-    const breakName  = `u_${node.id}_maskBreak`;
-    const countName  = `u_${node.id}_maskCount`;
+    const posName    = `u_${safeKey}_maskPos`;
+    const normName   = `u_${safeKey}_maskN`;
+    const weightName = `u_${safeKey}_maskW`;
+    const breakName  = `u_${safeKey}_maskBreak`;
+    const countName  = `u_${safeKey}_maskCount`;
 
     const posArr    = new Float32Array(GLSL_MASK_CAP * 3);
     const normArr   = new Float32Array(GLSL_MASK_CAP * 3);
     const weightArr = new Float32Array(GLSL_MASK_CAP);
-    const breakArr  = new Float32Array(GLSL_MASK_CAP); // 1.0 = "this sample starts a NEW stroke"
+    const breakArr  = new Float32Array(GLSL_MASK_CAP);
     const breakSet  = new Set(strokeBreaksDecimated);
     samples.forEach((s, i) => {
       posArr[i * 3]     = s.x;
@@ -1110,15 +1135,8 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
     this.intUniforms.set(countName, samples.length);
 
     if (isPath) {
-      // PATH mode — swept-tube distance to the stroke's own segments.
-      // This is the GLSL counterpart that was previously MISSING
-      // entirely: ray-march rendering always used point-cloud
-      // interpolation regardless of mode, which is why baked paint kept
-      // looking beaded/patterned even after the CPU-side fix. Mirrors
-      // surfaceMask.js's _evaluateSegmentedMask exactly, including the
-      // per-index isolated-point fallback for single-click dabs.
       this._maskFnDecls.push(`
-// mask ${fn}  (node ${node.id}, PATH/stroke — up to ${GLSL_MASK_CAP} samples)
+// mask ${fn}  (host ${hostNode.id}, PATH/stroke — up to ${GLSL_MASK_CAP} samples)
 uniform vec3  ${posName}[${GLSL_MASK_CAP}];
 uniform vec3  ${normName}[${GLSL_MASK_CAP}];
 uniform float ${weightName}[${GLSL_MASK_CAP}];
@@ -1136,7 +1154,6 @@ float ${fn}(vec3 p) {
     if (!isEnd && (i + 1 < ${GLSL_MASK_CAP}) && ${breakName}[i + 1] > 0.5) isEnd = true;
 
     if (isStart && isEnd) {
-      // Isolated single-point stroke (a click/dab) — point contribution.
       vec3 dd = p - ${posName}[i];
       float dist = length(dd);
       if (dist < ${radius}) {
@@ -1148,7 +1165,6 @@ float ${fn}(vec3 p) {
         sumW += wlg; sumWeighted += wlg * ${weightName}[i]; missProduct *= (1.0 - wlg);
       }
     } else if (!isEnd) {
-      // Segment i -> i+1 contribution.
       vec3 a = ${posName}[i];
       vec3 b = ${posName}[i + 1];
       vec3 ab = b - a;
@@ -1179,9 +1195,8 @@ float ${fn}(vec3 p) {
   return clamp(envelope * localAverage, 0.0, 1.0);
 }`);
     } else {
-      // FLOOD mode — unordered point cloud, unchanged from before.
       this._maskFnDecls.push(`
-// mask ${fn}  (node ${node.id}, FLOOD — up to ${GLSL_MASK_CAP} samples)
+// mask ${fn}  (host ${hostNode.id}, FLOOD — up to ${GLSL_MASK_CAP} samples)
 uniform vec3  ${posName}[${GLSL_MASK_CAP}];
 uniform vec3  ${normName}[${GLSL_MASK_CAP}];
 uniform float ${weightName}[${GLSL_MASK_CAP}];
@@ -1222,21 +1237,24 @@ float ${fn}(vec3 p) {
    * not a kernel-weighted coverage value. See that function's header for
    * the full rationale.
    */
-  _maskDistanceGLSL(node) {
-    if (!maskHasContent(node?.mask)) return null;
+  _maskDistanceGLSL(hostNode, mask = hostNode.mask, cacheKey = hostNode.id) {
+    if (!maskHasContent(mask)) return null;
     if (!this._maskDistFnCache) this._maskDistFnCache = new Map();
-    if (this._maskDistFnCache.has(node.id)) return this._maskDistFnCache.get(node.id);
+    if (this._maskDistFnCache.has(cacheKey)) return this._maskDistFnCache.get(cacheKey);
 
-    const fn = `maskDist_${node.id}`;
-    this._maskDistFnCache.set(node.id, fn);
+    const safeKey = String(cacheKey).replace(/[^a-zA-Z0-9_]/g, '_');
+    const uniformOwner = { id: safeKey };
 
-    const GLSL_MASK_CAP = this._resolveMaskGlslTier(node);
-    const decimated = decimateOrderedPath(node.mask.samples, node.mask.strokeBreaks, GLSL_MASK_CAP, node.mask.strokeLengths);
+    const fn = `maskDist_${safeKey}`;
+    this._maskDistFnCache.set(cacheKey, fn);
+
+    const GLSL_MASK_CAP = this._resolveMaskGlslTier(hostNode, mask, cacheKey);
+    const decimated = decimateOrderedPath(mask.samples, mask.strokeBreaks, GLSL_MASK_CAP, mask.strokeLengths);
     const samples = decimated.samples;
     const strokeBreaksDecimated = decimated.strokeBreaks;
 
-    const radius  = this._uniformFloat(node, 'maskDistRadius', computeMaskDomeRadius(samples, node.mask.falloffRadius));
-    const nThresh = this._uniformFloat(node, 'maskDistNThresh', 1 - (node.mask.normalThreshold ?? -1));
+    const radius  = this._uniformFloat(uniformOwner, 'maskDistRadius', computeMaskDomeRadius(samples, mask.falloffRadius));
+    const nThresh = this._uniformFloat(uniformOwner, 'maskDistNThresh', 1 - (mask.normalThreshold ?? -1));
 
     if (samples.length === 0) {
       this._maskFnDecls.push(`// maskDist ${fn} (empty)\nfloat ${fn}(vec3 p) { return 1e6; }`);
@@ -1248,18 +1266,15 @@ float ${fn}(vec3 p) {
     bcx/=samples.length; bcy/=samples.length; bcz/=samples.length;
     let maxSpread = 0;
     samples.forEach(s => { const d = Math.hypot(s.x-bcx, s.y-bcy, s.z-bcz); if (d>maxSpread) maxSpread=d; });
-    // UNIFORMS, not baked literals — see the identical fix in
-    // _maskFieldGLSL above for the full rationale (this was the other
-    // half of the mid-paint-stroke recompile storm).
-    const boundCx = this._uniformFloat(node, 'maskDistBoundCx', bcx);
-    const boundCy = this._uniformFloat(node, 'maskDistBoundCy', bcy);
-    const boundCz = this._uniformFloat(node, 'maskDistBoundCz', bcz);
-    const boundSpread = this._uniformFloat(node, 'maskDistBoundSpread', maxSpread);
+    const boundCx = this._uniformFloat(uniformOwner, 'maskDistBoundCx', bcx);
+    const boundCy = this._uniformFloat(uniformOwner, 'maskDistBoundCy', bcy);
+    const boundCz = this._uniformFloat(uniformOwner, 'maskDistBoundCz', bcz);
+    const boundSpread = this._uniformFloat(uniformOwner, 'maskDistBoundSpread', maxSpread);
 
-    const posName   = `u_${node.id}_mdPos`;
-    const normName  = `u_${node.id}_mdN`;
-    const breakName = `u_${node.id}_mdBreak`;
-    const countName = `u_${node.id}_mdCount`;
+    const posName   = `u_${safeKey}_mdPos`;
+    const normName  = `u_${safeKey}_mdN`;
+    const breakName = `u_${safeKey}_mdBreak`;
+    const countName = `u_${safeKey}_mdCount`;
 
     const posArr   = new Float32Array(GLSL_MASK_CAP * 3);
     const normArr  = new Float32Array(GLSL_MASK_CAP * 3);
@@ -1276,7 +1291,7 @@ float ${fn}(vec3 p) {
     this.intUniforms.set(countName, samples.length);
 
     this._maskFnDecls.push(`
-// maskDist ${fn}  (node ${node.id}, true min distance)
+// maskDist ${fn}  (host ${hostNode.id}, true min distance)
 uniform vec3  ${posName}[${GLSL_MASK_CAP}];
 uniform vec3  ${normName}[${GLSL_MASK_CAP}];
 uniform float ${breakName}[${GLSL_MASK_CAP}];
@@ -1368,6 +1383,63 @@ float ${fn}(vec3 p) {
     const region = this._regionRegistry.create(hostNodeId, 'embedAnchor', null);
     this._embedRegionIds.set(cacheKey, region.id);
     return region.id;
+  }
+
+  /**
+   * Fetch (creating on first use) the SurfaceRegion backing one host
+   * node's paint mask — the mask counterpart to _getOrCreateEmbedRegion
+   * above. Unlike embed regions (keyed by the embedNode CONSUMING a
+   * host), mask regions are keyed by the HOST ITSELF, since the mask
+   * lives on the host and can be read by more than one consumer (a
+   * masked mapper, a masked blend, an embedNode's paintedRegion path)
+   * without needing separate identities per consumer.
+   */
+  _getOrCreateMaskRegion(hostNodeId, cacheKey = hostNodeId) {
+    const existingId = this._maskRegionIds.get(cacheKey);
+    if (existingId != null && this._regionRegistry.getRegion(existingId)) {
+      return existingId;
+    }
+    // hostNodeId — the REAL host — is always what gets stored on the
+    // SurfaceRegion itself, regardless of cacheKey. This is what keeps
+    // destroyRegionsForNode's regionsForHost() cascade correct for
+    // region-targeted masks too: it finds this region when the REAL host
+    // is deleted, no matter how many regions/cacheKeys point at that host.
+    const region = this._regionRegistry.create(hostNodeId, 'mask', null);
+    this._maskRegionIds.set(cacheKey, region.id);
+    return region.id;
+  }
+
+  /**
+   * Destroy any SurfaceRegion this evaluator holds that is tied to a
+   * node being removed from the graph — see NodeEvaluator's identical
+   * method for the two-case rationale (Case A: nodeId as embed-region
+   * CONSUMER via _embedRegionIds; Case B: nodeId as HOST, found via
+   * regionsForHost()). GLSLEvaluator additionally has to scrub
+   * _maskRegionIds in Case B: a node's OWN mask region has
+   * hostNodeId === that same node's id (see _getOrCreateMaskRegion
+   * above), so regionsForHost(nodeId) always returns it — there is no
+   * separate "Case A for masks", since a mask has no consumer/host
+   * split the way an embed does.
+   */
+  destroyRegionsForNode(nodeId) {
+    // Case A — nodeId is an embedNode consumer.
+    const ownEmbedRegionId = this._embedRegionIds.get(nodeId);
+    if (ownEmbedRegionId != null) {
+      this._regionRegistry.destroy(ownEmbedRegionId);
+      this._embedRegionIds.delete(nodeId);
+    }
+
+    // Case B — nodeId is a host (covers its own mask region, and any
+    // other embedNode's region built on top of it as host).
+    this._regionRegistry.regionsForHost(nodeId).forEach(region => {
+      this._regionRegistry.destroy(region.id);
+      this._embedRegionIds.forEach((regionId, cacheKey) => {
+        if (regionId === region.id) this._embedRegionIds.delete(cacheKey);
+      });
+      this._maskRegionIds.forEach((regionId, hostKey) => {
+        if (regionId === region.id) this._maskRegionIds.delete(hostKey);
+      });
+    });
   }
 
   _computeEmbedFrameField(hostNodeId, anchor, regionSize, cacheKey) {
@@ -2474,6 +2546,109 @@ float ${fn}(vec3 p) {
                   vec3( ${hX}, ${hY}, ${hZ}));
   vec3 rp = p - id * vec3(${sX},${sY},${sZ});
   return ${inputFn}(rp);
+}`;
+      }
+
+      case 'ifsBlend': {
+        const inputFn = this._resolveInputFn(node, 'sdf');
+        if (!inputFn) return this._fallbackAdaptive(fn, node.id, 'ifsBlend missing sdf', this._nodeOutputIs3D(node));
+
+        const mode  = p.transformMode ?? 'affine';
+        const iters = Math.max(1, Math.min(16, Math.round(p.iterations ?? 4)));
+
+        const edge      = this.graph.getIncomingEdge(node.id, 'sdf');
+        const baseNode  = edge ? this.graph.nodes.get(edge.fromNode) : null;
+        const inputIs3D = baseNode && this._nodeOutputIs3D(baseNode);
+
+        // ── fold2d: classic KIFS fold — q*scale - offset*(scale-1), scale>1
+        if (mode === 'fold2d') {
+          const envelope = p.foldEnvelope ?? 1;
+          const rot   = this._uniformFloat(node, 'foldRotation', p.foldRotation ?? 0);
+          const scale = this._uniformFloat(node, 'foldScale', Math.max(p.foldScale ?? 2, 1.0001));
+          const offX  = this._uniformFloat(node, 'foldOffsetX', (p.foldOffsetX ?? 1) * envelope);
+          const offY  = this._uniformFloat(node, 'foldOffsetY', (p.foldOffsetY ?? 1) * envelope);
+          const dim   = inputIs3D ? 'vec3' : 'vec2';
+          const callExpr = inputIs3D
+            ? `${inputFn}(vec3(q.x, q.y, p.z))`
+            : `${inputFn}(vec2(q.x, q.y))`;
+
+          return `// ifsBlend node ${node.id}  (fold2d)
+float ${fn}(${dim} p) {
+  vec2 q = p.xy;
+  float c = cos(-${rot}); float s = sin(-${rot});
+  float scalePow = 1.0;
+  for (int i = 0; i < ${iters}; i++) {
+    q = abs(q);
+    vec2 rq = vec2(q.x*c - q.y*s, q.x*s + q.y*c);
+    q = rq * ${scale} - vec2(${offX}, ${offY}) * (${scale} - 1.0);
+    scalePow *= ${scale};
+  }
+  float d = ${callExpr};
+  return d / scalePow;
+}`;
+        }
+
+        // ── fold3d: octant-sorted fold, always 3D output ────────────────────
+        if (mode === 'fold3d') {
+          const envelope = p.foldEnvelope ?? 1;
+          const rotX  = this._uniformFloat(node, 'foldRotationX', p.foldRotation ?? 0);
+          const rotY  = this._uniformFloat(node, 'foldRotationY', p.foldRotationY ?? 0);
+          const scale = this._uniformFloat(node, 'foldScale', Math.max(p.foldScale ?? 2, 1.0001));
+          const offX  = this._uniformFloat(node, 'foldOffsetX', (p.foldOffsetX ?? 1) * envelope);
+          const offY  = this._uniformFloat(node, 'foldOffsetY', (p.foldOffsetY ?? 1) * envelope);
+          const offZ  = this._uniformFloat(node, 'foldOffsetZ', (p.foldOffsetZ ?? 1) * envelope);
+          const callExpr = inputIs3D ? `${inputFn}(q)` : `${inputFn}(q.xy)`;
+
+          return `// ifsBlend node ${node.id}  (fold3d)
+float ${fn}(vec3 p) {
+  vec3 q = p;
+  float cX = cos(-${rotX}); float sX = sin(-${rotX});
+  float cY = cos(-${rotY}); float sY = sin(-${rotY});
+  float scalePow = 1.0;
+  for (int i = 0; i < ${iters}; i++) {
+    q = abs(q);
+    if (q.x < q.y) { float t0 = q.x; q.x = q.y; q.y = t0; }
+    if (q.y < q.z) { float t0 = q.y; q.y = q.z; q.z = t0; }
+    if (q.x < q.y) { float t0 = q.x; q.x = q.y; q.y = t0; }
+    float ny = q.y*cX - q.z*sX; float nz = q.y*sX + q.z*cX;
+    q.y = ny; q.z = nz;
+    float nx = q.x*cY + q.z*sY; nz = -q.x*sY + q.z*cY;
+    q.x = nx; q.z = nz;
+    q = q*${scale} - vec3(${offX}, ${offY}, ${offZ}) * (${scale} - 1.0);
+    scalePow *= ${scale};
+  }
+  float d = ${callExpr};
+  return d / scalePow;
+}`;
+        }
+
+        // ── affine (default) — matches NodeEvaluator.js's CPU defaults
+        // and copySmoothness param exactly ──────────────────────────────
+        const rot   = this._uniformFloat(node, 'ifsRotation', p.iterRotation ?? 0.3);
+        const scale = this._uniformFloat(node, 'ifsScale', p.iterScale ?? 0.6);
+        const offX  = this._uniformFloat(node, 'ifsOffsetX', p.iterOffsetX ?? 0.9);
+        const offY  = this._uniformFloat(node, 'ifsOffsetY', p.iterOffsetY ?? 0.4);
+        const sm    = this._uniformFloat(node, 'ifsSmoothness', p.copySmoothness ?? 0);
+        const dim   = inputIs3D ? 'vec3' : 'vec2';
+        const callExpr = inputIs3D
+          ? `${inputFn}(vec3(tp.x, tp.y, p.z))`
+          : `${inputFn}(vec2(tp.x, tp.y))`;
+
+        return `// ifsBlend node ${node.id}  (affine)
+float ${fn}(${dim} p) {
+  vec2 tp = p.xy;
+  float c = cos(${rot}); float s = sin(${rot});
+  float d = 1e10;
+  float scalePow = 1.0;
+  for (int i = 0; i < ${iters}; i++) {
+    float di = ${callExpr} / scalePow;
+    d = (i == 0) ? di : rUnion(d, di, ${sm});
+    float nx = ${scale}*(c*tp.x - s*tp.y) + ${offX};
+    float ny = ${scale}*(s*tp.x + c*tp.y) + ${offY};
+    tp = vec2(nx, ny);
+    scalePow *= ${scale};
+  }
+  return d;
 }`;
       }
 

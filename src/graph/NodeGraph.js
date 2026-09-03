@@ -57,7 +57,7 @@ export class NodeGraph {
    *   pivotX/Y/Z, rotateX/Y/Z, scale). Defaults to identity. Every node gets
    *   a transform regardless of type — it is not part of NodeSpec params.
    */
-  addNode(type, params = {}, uiPos = { x: 0, y: 0 }, forceId = null, transform = null, mask = null) {
+  addNode(type, params = {}, uiPos = { x: 0, y: 0 }, forceId = null, transform = null, mask = null, regions = null) {
     const spec = NODE_TYPES[type];
     if (!spec) throw new Error(`Unknown node type: ${type}`);
 
@@ -77,11 +77,66 @@ export class NodeGraph {
       // trailing optional param — every existing addNode() call site
       // (4-arg form) is unaffected; it simply gets a fresh empty mask.
       mask:      { ...createEmptyMask(), ...(mask || {}) },
+      // ADDITIONAL named regions on this host, alongside (not replacing)
+      // `mask` above — see addRegion() below. Empty by default; a host
+      // with no additional regions behaves identically to before this
+      // was added. Each entry has the same shape as `mask` plus {id,
+      // label}. Consumed today only by embedNode's optional `regionId`
+      // param (NodeSpec.js) — a decoration can target one specific named
+      // region on its host instead of the host's single default mask.
+      regions:   Array.isArray(regions) ? regions.map(r => ({ ...createEmptyMask(), ...r })) : [],
     };
 
     this.nodes.set(node.id, node);
     this._notify('nodeAdded', node);
     return node;
+  }
+
+  /**
+   * Add a new named region to a node, alongside its existing `mask`.
+   * Region ids are local to the node and start at 1, computed fresh from
+   * the current max each call — no separate counter field to keep in
+   * sync, and this stays correct after deserialize (which may restore
+   * regions with arbitrary existing ids) with zero extra bookkeeping.
+   * @returns {object|null} the new region, or null if nodeId doesn't exist.
+   */
+  addRegion(nodeId, label = null) {
+    const node = this.nodes.get(nodeId);
+    if (!node) return null;
+    if (!Array.isArray(node.regions)) node.regions = [];
+    const maxExistingId = node.regions.reduce((m, r) => Math.max(m, r.id || 0), 0);
+    const id = maxExistingId + 1;
+    const region = { id, label: label ?? `Region ${id}`, ...createEmptyMask() };
+    node.regions.push(region);
+    this._notify('regionAdded', { nodeId, regionId: id });
+    return region;
+  }
+
+  /** Remove a named region. Returns false if the node or region id doesn't exist. */
+  removeRegion(nodeId, regionId) {
+    const node = this.nodes.get(nodeId);
+    if (!node || !Array.isArray(node.regions)) return false;
+    const idx = node.regions.findIndex(r => r.id === regionId);
+    if (idx === -1) return false;
+    node.regions.splice(idx, 1);
+    this._notify('regionRemoved', { nodeId, regionId });
+    return true;
+  }
+
+  /** Update one field of a named region — mirrors updateNodeMask's shape. */
+  updateRegionField(nodeId, regionId, field, value) {
+    const node = this.nodes.get(nodeId);
+    const region = node?.regions?.find(r => r.id === regionId);
+    if (!region) return false;
+    region[field] = value;
+    this._notify('regionChanged', { nodeId, regionId, field, value });
+    return true;
+  }
+
+  /** Look up a specific named region on a node, or null if it doesn't exist. */
+  getRegion(nodeId, regionId) {
+    const node = this.nodes.get(nodeId);
+    return node?.regions?.find(r => r.id === regionId) ?? null;
   }
 
   removeNode(nodeId) {
@@ -321,6 +376,9 @@ export class NodeGraph {
         // still trivial next to typical scene JSON, and painted regions
         // are exactly the kind of work Save/Export must preserve.
         mask:      { ...(node.mask || createEmptyMask()), samples: [...(node.mask?.samples || [])] },
+        // Additional named regions (Step 5) — same samples-array-copy
+        // treatment as `mask` above, applied per region.
+        regions:   (node.regions || []).map(r => ({ ...r, samples: [...(r.samples || [])] })),
       });
     });
 
@@ -371,6 +429,9 @@ export class NodeGraph {
         // mask block. Default to empty (unpainted) — identical rendering
         // to before this feature existed.
         mask:      n.mask ? { ...createEmptyMask(), ...n.mask } : createEmptyMask(),
+        // Migration: scenes saved before Step 5 have no regions array —
+        // default to empty, identical to every node before this existed.
+        regions:   Array.isArray(n.regions) ? n.regions.map(r => ({ ...createEmptyMask(), ...r })) : [],
       });
     }
 

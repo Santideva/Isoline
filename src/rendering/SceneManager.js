@@ -58,8 +58,16 @@ export class SceneManager {
     mountElement.appendChild(this._gizmoOverlay);
     this._gizmoNodeId       = null; // node currently showing a pivot gizmo, or null
     this._snapHighlightWorld = null; // {x,y,z} world point of an active snap highlight, or null
-    this._embedRegionNodeId = null; // embedNode currently showing its anchor+region ring, or null
-    this._paintPreviewNodeId = null; // node currently showing its painted-region dot overlay, or null
+    // Sets, not singletons — multiple nodes' embed-anchor rings and/or
+    // paint-preview overlays can be shown simultaneously (e.g. comparing
+    // two embedNodes' regions side by side). Each used to be a single
+    // nullable field, so opening a second node's overlay silently hid
+    // the first one's. See showEmbedRegion/hideEmbedRegion and
+    // showPaintPreview/hidePaintPreview below for the corrected contract
+    // — callers now always pass the SAME nodeId to hide that they passed
+    // to show, never a bare "hide whatever's currently showing".
+    this._embedRegionNodeIds = new Set(); // embedNode ids currently showing their anchor+region ring
+    this._paintPreviewNodeIds = new Set(); // node ids currently showing their painted-region dot overlay
     this._resizeGizmoOverlay();
 
     // Attach OrbitControls to the CONTAINER, not to renderer.domElement.
@@ -879,13 +887,13 @@ export class SceneManager {
       }
     }
 
-    if (this._embedRegionNodeId !== null) {
-      this._drawEmbedRegionOverlay(ctx, project);
-    }
+    this._embedRegionNodeIds.forEach(nodeId => {
+      this._drawEmbedRegionOverlay(nodeId, ctx, project);
+    });
 
-    if (this._paintPreviewNodeId !== null) {
-      this._drawPaintPreviewOverlay(ctx, project);
-    }
+    this._paintPreviewNodeIds.forEach(nodeId => {
+      this._drawPaintPreviewOverlay(nodeId, ctx, project);
+    });
   }
 
   /**
@@ -897,8 +905,8 @@ export class SceneManager {
    * world→screen projection helper _drawGizmoOverlay already builds for
    * the pivot gizmo and embed-region ring, adding no new rendering path.
    */
-  _drawPaintPreviewOverlay(ctx, project) {
-    const node = stateStore.nodeGraph.nodes.get(this._paintPreviewNodeId);
+  _drawPaintPreviewOverlay(nodeId, ctx, project) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
     const samples = node?.mask?.samples;
     if (!Array.isArray(samples) || samples.length === 0) return;
 
@@ -939,25 +947,53 @@ export class SceneManager {
     });
   }
 
-  /** Show/hide the paint-region dot overlay for a given node. */
+  /**
+   * Show/hide the paint-region dot overlay for a given node. Multiple
+   * nodes can have this shown at once — showing node B's overlay no
+   * longer hides node A's. Callers must hide by the SAME nodeId they
+   * showed; see _armPaintBrush/_armPaintFlood in NodeCanvas.js for the
+   * toggle logic and the cross-arming fix this enables.
+   */
   showPaintPreview(nodeId) {
-    this._paintPreviewNodeId = nodeId;
+    this._paintPreviewNodeIds.add(nodeId);
     this._drawGizmoOverlay();
   }
 
-  hidePaintPreview() {
-    this._paintPreviewNodeId = null;
+  hidePaintPreview(nodeId) {
+    this._paintPreviewNodeIds.delete(nodeId);
     this._drawGizmoOverlay();
   }
 
+  /** True if this node currently has its paint-preview overlay shown. */
+  isPaintPreviewVisible(nodeId) {
+    return this._paintPreviewNodeIds.has(nodeId);
+  }
+
+  /**
+   * Show/hide an embedNode's anchor+region ring. Multiple embedNodes can
+   * have this shown at once — see showPaintPreview's identical comment
+   * above. Callers hide by the SAME nodeId they showed; NodeCanvas no
+   * longer needs its own "which node's ring is showing" bookkeeping
+   * (formerly _embedRegionVisibleFor) to avoid hiding a DIFFERENT node's
+   * ring — deleting an id that isn't in the set is already a safe no-op.
+   */
   showEmbedRegion(nodeId) {
-    this._embedRegionNodeId = nodeId;
+    this._embedRegionNodeIds.add(nodeId);
     this._drawGizmoOverlay();
   }
 
-  hideEmbedRegion() {
-    this._embedRegionNodeId = null;
+  hideEmbedRegion(nodeId) {
+    this._embedRegionNodeIds.delete(nodeId);
+    // The anchor/frame/curvature computation cached per node id in
+    // _drawEmbedRegionOverlay (see its fingerprint-keyed cache) is
+    // pointless to keep once the ring is hidden.
+    this._embedRegionCache?.delete(nodeId);
     this._drawGizmoOverlay();
+  }
+
+  /** True if this embedNode currently has its region ring shown. */
+  isEmbedRegionVisible(nodeId) {
+    return this._embedRegionNodeIds.has(nodeId);
   }
 
   /**
@@ -972,8 +1008,8 @@ export class SceneManager {
    * path, and forcing a full cache invalidation every frame here would
    * needlessly cost every OTHER render path that shares the same evaluator.
    */
-  _drawEmbedRegionOverlay(ctx, project) {
-    const node = stateStore.nodeGraph.nodes.get(this._embedRegionNodeId);
+  _drawEmbedRegionOverlay(nodeId, ctx, project) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
     if (!node || node.type !== 'embedNode') return;
     const hostEdge = stateStore.nodeGraph.getIncomingEdge(node.id, 'hostSdf');
     if (!hostEdge) return;

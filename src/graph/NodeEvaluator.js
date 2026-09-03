@@ -594,7 +594,14 @@ export class NodeEvaluator {
           ? this._buildTilingFoldFn(hostNodeForTiling)
           : null;
 
-        const hostMask = hostNodeForTiling ? hostNodeForTiling.mask : null;
+        // Step 5 — target a specific named region on the host, if this
+        // embedNode's regionId param is set (>0). Everything downstream
+        // in this case already reads the LOCAL `hostMask` variable rather
+        // than `hostNodeForTiling.mask` directly, so this is the only
+        // line that needs to change for region-targeting to work.
+        const hostMask = node.params.regionId > 0
+          ? (hostNodeForTiling?.regions?.find(r => r.id === node.params.regionId) ?? null)
+          : (hostNodeForTiling ? hostNodeForTiling.mask : null);
         const useMask = maskHasContent(hostMask);
         const isPaintMask = useMask && hostMask.mode !== 'curvatureFlood';
 
@@ -756,27 +763,100 @@ export class NodeEvaluator {
 
       case 'ifsBlend': {
         const baseSDF = this._resolveSDF(node, 'sdf');
-        const { iterations, iterRotation, iterScale, iterOffsetX, iterOffsetY } = node.params;
+        if (!baseSDF) return { result: () => Infinity };
+
+        const {
+          transformMode, iterations,
+          iterRotation, iterScale, iterOffsetX, iterOffsetY, copySmoothness,
+          foldRotation, foldRotationY, foldScale, foldOffsetX, foldOffsetY, foldOffsetZ,
+          foldEnvelope,
+        } = node.params;
+        const mode     = transformMode ?? 'affine';
+        const iters    = Math.max(1, Math.min(16, Math.round(iterations ?? 4)));
+        const envelope = foldEnvelope ?? 1;
+
+        // ── fold2d: fold XY inward `iters` times, evaluate child ONCE ──────
+        if (mode === 'fold2d') {
+          const rot   = foldRotation ?? 0;
+          const scale = Math.max(foldScale ?? 2, 1.0001);
+          const offX  = (foldOffsetX ?? 1) * envelope;
+          const offY  = (foldOffsetY ?? 1) * envelope;
+          const cosR = Math.cos(-rot), sinR = Math.sin(-rot);
+          const scalePow = Math.pow(scale, iters);
+
+          const sdfFn = (pt, cs = [], t = 0) => {
+            let x = pt.x, y = pt.y;
+            for (let i = 0; i < iters; i++) {
+              x = Math.abs(x);
+              y = Math.abs(y);
+              const rx = x * cosR - y * sinR;
+              const ry = x * sinR + y * cosR;
+              x = rx * scale - offX * (scale - 1);
+              y = ry * scale - offY * (scale - 1);
+            }
+            const d = baseSDF({ x, y, z: pt.z || 0 }, cs, t);
+            return d / scalePow;
+          };
+          return { result: sdfFn };
+        }
+
+        // ── fold3d: octant-sorted fold, always 3D ───────────────────────────
+        if (mode === 'fold3d') {
+          const rotX  = foldRotation ?? 0;
+          const rotY  = foldRotationY ?? 0;
+          const scale = Math.max(foldScale ?? 2, 1.0001);
+          const offX  = (foldOffsetX ?? 1) * envelope;
+          const offY  = (foldOffsetY ?? 1) * envelope;
+          const offZ  = (foldOffsetZ ?? 1) * envelope;
+          const cosX = Math.cos(-rotX), sinX = Math.sin(-rotX);
+          const cosY = Math.cos(-rotY), sinY = Math.sin(-rotY);
+          const scalePow = Math.pow(scale, iters);
+
+          const sdfFn = (pt, cs = [], t = 0) => {
+            let x = pt.x, y = pt.y, z = pt.z || 0;
+            for (let i = 0; i < iters; i++) {
+              x = Math.abs(x); y = Math.abs(y); z = Math.abs(z);
+              if (x < y) { const tmp = x; x = y; y = tmp; }
+              if (y < z) { const tmp = y; y = z; z = tmp; }
+              if (x < y) { const tmp = x; x = y; y = tmp; }
+              let ny = y * cosX - z * sinX;
+              let nz = y * sinX + z * cosX;
+              y = ny; z = nz;
+              let nx = x * cosY + z * sinY;
+              nz = -x * sinY + z * cosY;
+              x = nx; z = nz;
+              x = x * scale - offX * (scale - 1);
+              y = y * scale - offY * (scale - 1);
+              z = z * scale - offZ * (scale - 1);
+            }
+            const d = baseSDF({ x, y, z }, cs, t);
+            return d / scalePow;
+          };
+          return { result: sdfFn };
+        }
+
+        // ── affine (default) — N copies, unioned. Smoothness is now a
+        // user-controlled param, default 0 = hard/crisp union ────────────
         const T = makeAffine({
-          rotation: iterRotation, scale: iterScale,
-          translate: { x: iterOffsetX, y: iterOffsetY },
-        })
+          rotation: iterRotation ?? 0.3, scale: iterScale ?? 0.6,
+          translate: { x: iterOffsetX ?? 0.9, y: iterOffsetY ?? 0.4 },
+        });
         const scaleFactor = isInvertible(T)
           ? Math.sqrt(Math.abs(T.a * T.d - T.b * T.c))
           : 1;
+        const smoothness = copySmoothness ?? 0;
 
         const sdfFn = (pt, cs = [], t = 0) => {
           let result = Infinity;
           let tp = { ...pt };
-          for (let i = 0; i < iterations; i++) {
+          for (let i = 0; i < iters; i++) {
             const d = baseSDF(tp, cs, t) / Math.pow(scaleFactor, i);
-            result = i === 0 ? d : weightedRUnion(result, d, 8);
-            // Apply transform for next iteration
+            result = i === 0 ? d : weightedRUnion(result, d, smoothness);
             const prevZ = tp.z || 0;
             tp = {
               x: T.a * tp.x + T.b * tp.y + T.tx,
               y: T.c * tp.x + T.d * tp.y + T.ty,
-              z: prevZ,   // forward z — 2D affine transform doesn't touch it
+              z: prevZ,
             };
           }
           return result;
@@ -1353,6 +1433,44 @@ export class NodeEvaluator {
     const region = this._regionRegistry.create(hostNodeId, 'embedAnchor', null);
     this._embedRegionIds.set(cacheKey, region.id);
     return region.id;
+  }
+
+  /**
+   * Destroy any SurfaceRegion this evaluator holds that is tied to a
+   * node being removed from the graph. Two cases, because embed regions
+   * are keyed by TWO different node ids depending on which side you ask
+   * from — see _getOrCreateEmbedRegion above:
+   *
+   *   Case A — nodeId is a CONSUMER (an embedNode whose own id is the
+   *     region's cache key in _embedRegionIds). Destroy that region and
+   *     drop the cache-key entry.
+   *   Case B — nodeId is a HOST (the shape some embedNode's region was
+   *     built ON TOP OF — region.hostNodeId === nodeId). RegionRegistry
+   *     already indexes by host via regionsForHost(), so no separate
+   *     reverse map is needed to find these; only _embedRegionIds needs
+   *     scrubbing afterward, since its keys are consumer ids, not host
+   *     ids, and won't be found by a lookup keyed on nodeId directly.
+   *
+   * Call this from the SAME place the node's edges and graph entry are
+   * removed (NodeCanvas's delete handlers). Order relative to
+   * graph.removeNode() doesn't matter — this only touches the
+   * evaluator's own bookkeeping, never the graph itself.
+   */
+  destroyRegionsForNode(nodeId) {
+    // Case A
+    const ownRegionId = this._embedRegionIds.get(nodeId);
+    if (ownRegionId != null) {
+      this._regionRegistry.destroy(ownRegionId);
+      this._embedRegionIds.delete(nodeId);
+    }
+
+    // Case B
+    this._regionRegistry.regionsForHost(nodeId).forEach(region => {
+      this._regionRegistry.destroy(region.id);
+      this._embedRegionIds.forEach((regionId, cacheKey) => {
+        if (regionId === region.id) this._embedRegionIds.delete(cacheKey);
+      });
+    });
   }
 
   /**

@@ -10,6 +10,11 @@ import { stateStore }   from "./state/stateStore.js";
 import { logger }       from "./utils/logger.js";
 import { saveScene }    from "./persistence.js";
 import { NodeCanvas }   from "./ui/NodeCanvas.js";
+// Importing this ALSO registers every AnimationPortal — the
+// registerAnimationPortal(...) calls at the bottom of that file run at
+// module-load time as a side effect of this import.
+import { ANIMATION_PORTALS } from "./animation/AnimationPortal.js";
+import * as portalTestKitModule from "./animation/portalTestKit.js";
 import * as surfaceMaskModule from "./utils/surfaceMask.js";
 
 // ── Error monitoring (production only) ────────────────────────────────────
@@ -100,9 +105,11 @@ setInterval(() => stateStore.runGarbageCollection(), 5 * 60 * 1000);
 sceneManager.start();
 
 // ── 10. Debug exposure ────────────────────────────────────────────────────────
-window._sceneManager = sceneManager;
-window._stateStore   = stateStore;
-window._surfaceMask  = surfaceMaskModule;
+window._sceneManager     = sceneManager;
+window._stateStore       = stateStore;
+window._surfaceMask      = surfaceMaskModule;
+window._animationPortals = ANIMATION_PORTALS;
+window._portalTestKit    = portalTestKitModule;
 
 // ── 11. Node canvas ────────────────────────────────────────────────────────────
 // The overlay is transparent and does not block the 3D viewport.

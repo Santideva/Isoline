@@ -38,6 +38,7 @@ import { PORT_COLORS,
 import { drawMapperCurve }       from './previewRenderer.js';
 import { PolygonEditor }         from './PolygonEditor.js';
 import { maskHasContent }        from '../utils/surfaceMask.js';
+import { getAnimationPortal }    from '../animation/AnimationPortal.js';
 
 // Card dimensions — must match CARD_WIDTH/CARD_HEIGHT in layouts.js
 const CARD_W     = 220;
@@ -160,15 +161,23 @@ export class NodeCard {
    * Update a single param control to reflect an external change.
    */
   updateParam(paramName, value) {
-    const input = this.el.querySelector(`[data-param="${paramName}"]`);
-    if (!input) return;
-    if (input.type === 'range' || input.type === 'number') {
-      input.value = value;
-      const display = this.el.querySelector(`[data-param-display="${paramName}"]`);
-      if (display) display.textContent = typeof value === 'number' ? value.toFixed(2) : value;
-    } else if (input.tagName === 'SELECT') {
-      input.value = value;
-    }
+    // querySelectorAll, not querySelector — a portal-backed node's primary
+    // control and its Advanced-tier NodeSpec duplicate share the same
+    // data-param attribute (see _buildPortalControlRow), so an external
+    // update (e.g. viewport drag) must sync BOTH, not just whichever one
+    // querySelector happened to find first.
+    const inputs = this.el.querySelectorAll(`[data-param="${paramName}"]`);
+    inputs.forEach(input => {
+      if (input.type === 'range' || input.type === 'number') {
+        input.value = value;
+      } else if (input.tagName === 'SELECT') {
+        input.value = value;
+      }
+    });
+    const displays = this.el.querySelectorAll(`[data-param-display="${paramName}"]`);
+    displays.forEach(display => {
+      display.textContent = typeof value === 'number' ? value.toFixed(2) : value;
+    });
   }
 
   // ── DOM construction ──────────────────────────────────────────────────────
@@ -305,10 +314,9 @@ export class NodeCard {
     // (per-node scrub slider, camera attention on freeze) is built as part
     // of the sidebar/presentation work. See NodeCanvas._toggleFreezeVaryNode
     // for what Freeze/Explore actually do.
-    const VARY_ANIMATABLE_TYPES = new Set(['sinusoidalMapper', 'morphBlend', 'noiseDisplaceNode']);
     const _buildFreezeButton = () => {
       if (!this.onFreezeToggle) return null;
-      if (!VARY_ANIMATABLE_TYPES.has(this.node.type)) return null;
+      if (!getAnimationPortal(this.node.type)) return null;
       const isAnimated = this.node.params.animated === 'yes';
       return _actionBtn(
         isAnimated ? '❄ Freeze' : '▶ Explore',
@@ -532,15 +540,111 @@ export class NodeCard {
     portsRow.appendChild(outCol);
     body.appendChild(portsRow);
 
+    // ── Portal-driven control (Basic tier) ─────────────────────────────────
+    // For a node with a registered AnimationPortal, this ONE control —
+    // plus the Freeze/Explore button in _buildSpecialActions — is the
+    // entire Basic-tier surface for "exploring a variation." The node's
+    // full NodeSpec param list still exists below, gated behind Advanced
+    // (see the portalParamName exclusion in the params loop). A node with
+    // no registered portal is completely unaffected: portal is null,
+    // portalControl is null, this block is a no-op.
+    const portal = getAnimationPortal(this.node.type);
+    const portalControl = portal ? portal.primaryControl(this.node.params) : null;
+    const portalParamName = portalControl ? portalControl.paramName : null;
+    if (portalControl) {
+      body.appendChild(this._buildPortalControlRow(portal, portalControl));
+    }
+
     // Params section
     if (spec && spec.params.length > 0) {
       const params = document.createElement('div');
       params.style.cssText = 'padding: 4px 10px 8px;';
-      spec.params.forEach(p => params.appendChild(this._buildParam(p)));
+      this._paramsContainer = params; // referenced by _refreshIfsModeVisibility
+      spec.params.forEach(p => {
+        const row = this._buildParam(p);
+        // When a portal is driving this node, everything EXCEPT the
+        // portal's own primary control moves behind Advanced — Basic
+        // tier shows one slider + Freeze/Explore, not a full parameter
+        // dump. The primary-control param itself is intentionally NOT
+        // excluded from this full list too — its Advanced-tier duplicate
+        // gives access to its full NodeSpec range, which may differ from
+        // the portal's suggested range.
+        if (portal && p.name === portalParamName) {
+          return; // covered by the portal control above — no duplicate row at any tier
+        }
+        if (portal) {
+          row.classList.add('nc-advanced-only');
+        }
+        params.appendChild(row);
+      });
       body.appendChild(params);
     }
 
     return body;
+  }
+
+  /**
+   * Basic-tier consolidated control for a portal-backed node — the ONE
+   * slider AnimationPortal.primaryControl() names, plus a short status
+   * line from describe(). Shares data-param/data-param-display attributes
+   * with the ordinary param-slider convention (see _buildParamControl and
+   * the updateParam() fix above), so it writes through the SAME
+   * _handleParamChange pipeline and stays in sync with its Advanced-tier
+   * NodeSpec duplicate automatically — both just read/write
+   * node.params[paramName].
+   */
+  _buildPortalControlRow(portal, control) {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'padding: 2px 10px 6px;';
+
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:6px;';
+
+    const label = document.createElement('label');
+    label.textContent = control.label;
+    if (control.hint) label.title = control.hint;
+    label.style.cssText = `font-size:12px; opacity:0.85; min-width:50px; flex-shrink:0; ${control.hint ? 'cursor:help;' : ''}`;
+    row.appendChild(label);
+
+    const sliderWrap = document.createElement('div');
+    sliderWrap.style.cssText = 'display:flex; align-items:center; gap:4px; flex:1; min-width:0;';
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.dataset.param = control.paramName;
+    slider.min  = control.min;
+    slider.max  = control.max;
+    slider.step = control.step ?? 'any';
+    slider.value = control.value;
+    slider.style.cssText = 'flex:1; min-width:0; height:14px; accent-color:#EF9F27;'; // amber — matches mapper/Vary tone
+    if (control.hint) slider.title = control.hint;
+
+    const display = document.createElement('span');
+    display.dataset.paramDisplay = control.paramName;
+    display.textContent = Number(control.value).toFixed(2);
+    display.style.cssText = 'font-size:10px; opacity:0.8; min-width:32px; text-align:right; font-variant-numeric:tabular-nums;';
+
+    slider.addEventListener('mousedown', () => { if (this._undo) this._undo.snapshot(); });
+    slider.addEventListener('input', () => {
+      const v = parseFloat(slider.value);
+      display.textContent = v.toFixed(2);
+      this._handleParamChange(control.paramName, v);
+    });
+
+    sliderWrap.appendChild(slider);
+    sliderWrap.appendChild(display);
+    row.appendChild(sliderWrap);
+    wrap.appendChild(row);
+
+    const status = portal.describe(this.node.params);
+    if (status) {
+      const statusEl = document.createElement('div');
+      statusEl.textContent = status;
+      statusEl.style.cssText = 'font-size:10px; opacity:0.5; margin-top:2px; font-style:italic;';
+      wrap.appendChild(statusEl);
+    }
+
+    return wrap;
   }
 
   _buildPort(portSpec, direction) {
@@ -856,10 +960,38 @@ export class NodeCard {
     return container;
   }
 
+    // Which ifsBlend params are relevant to a given transformMode. Used for
+  // progressive disclosure on this one node type — mode-inert controls are
+  // not merely dimmed, they are not rendered at all, so the card only ever
+  // shows the ~5 sliders that actually do something for the selected mode.
+  static IFS_MODE_PARAM_VISIBILITY = {
+    affine: new Set(['transformMode', 'iterations', 'iterRotation', 'iterScale', 'iterOffsetX', 'iterOffsetY', 'copySmoothness']),
+    fold2d: new Set(['transformMode', 'iterations', 'foldRotation', 'foldScale', 'foldEnvelope', 'foldOffsetX', 'foldOffsetY']),
+    fold3d: new Set(['transformMode', 'iterations', 'foldRotation', 'foldRotationY', 'foldScale', 'foldEnvelope', 'foldOffsetX', 'foldOffsetY', 'foldOffsetZ']),
+  };
+
+  _isParamVisibleForMode(paramName) {
+    if (this.node.type !== 'ifsBlend') return true;
+    const mode = this.node.params.transformMode ?? 'affine';
+    const allowed = NodeCard.IFS_MODE_PARAM_VISIBILITY[mode];
+    return allowed ? allowed.has(paramName) : true;
+  }
+
+  _refreshIfsModeVisibility() {
+    if (!this._paramsContainer) return;
+    this._paramsContainer.querySelectorAll('[data-param-row]').forEach(rowEl => {
+      rowEl.style.display = this._isParamVisibleForMode(rowEl.dataset.paramRow) ? '' : 'none';
+    });
+  }
+
   _buildParam(paramSpec) {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; margin-bottom:4px; gap:6px;';
     if (paramSpec.advanced) row.classList.add('nc-advanced-only');
+    row.dataset.paramRow = paramSpec.name;
+    if (!this._isParamVisibleForMode(paramSpec.name)) {
+      row.style.display = 'none'; // progressive disclosure — hidden, not merely dimmed
+    }
 
     const label = document.createElement('label');
     // Use the optional human-readable label from NodeSpec if provided,
@@ -1533,6 +1665,13 @@ export class NodeCard {
     // Keep the rotation dial in sync with slider changes
     if (paramName === 'rotation' && this._drawRotationDial) {
       this._drawRotationDial(value);
+    }
+
+    // Switching an ifsBlend's mode changes which controls are relevant —
+    // re-hide/show the params section in place rather than requiring a
+    // full card rebuild (which would lose scroll position/focus).
+    if (this.node.type === 'ifsBlend' && paramName === 'transformMode') {
+      this._refreshIfsModeVisibility();
     }
 
     const MAPPER_TYPES = new Set([

@@ -89,6 +89,47 @@ export class SurfaceRegion {
   }
 }
 
+// ── Composition strategies (Step 4) ─────────────────────────────────────
+// Pluggable, NOT baked into RegionRegistry itself — a composition
+// strategy answers one question: given several regions' weights at the
+// same query point, what's the combined weight? Different semantic
+// categories reasonably want different answers, so this is a lookup
+// table of pure functions a caller selects by category, not a method on
+// SurfaceRegion or RegionRegistry. A new category registers its own rule
+// here without touching either class.
+export const COMPOSITION_STRATEGIES = {
+  // Coverage-style regions (paint masks): MAX, not sum — two overlapping
+  // strokes should read as "still just painted," not "twice as painted."
+  // Mirrors the same intuition surfaceMask.js's own point-cloud blending
+  // already applies WITHIN one stroke, extended across separate regions.
+  coverage: (weights) => weights.reduce((max, w) => Math.max(max, w), 0),
+
+  // Selection-style regions (e.g. "which of several named slots claims
+  // this point"): first clear winner, not a blend — overlapping
+  // selection regions should resolve to one answer, not an ambiguous
+  // partial value.
+  selection: (weights) => weights.find(w => w > 0.5) ?? 0,
+
+  // Embedding-domain regions (an embedNode's own confinement footprint):
+  // used SINGLY per consumer today (one embedNode targets exactly one
+  // region — see NodeEvaluator/GLSLEvaluator's embedNode case), so
+  // composing MULTIPLE regions in this category isn't a real question
+  // yet. Falls back to the same MAX rule as coverage until a concrete
+  // multi-region embedding case defines something more specific.
+  embeddingDomain: (weights) => weights.reduce((max, w) => Math.max(max, w), 0),
+};
+
+/**
+ * Combine several regions' weights at one query point using the strategy
+ * registered for `category`. Unrecognized categories fall back to
+ * 'coverage' (max) rather than throwing — composition is a refinement a
+ * caller opts into, not a hard requirement every category must define.
+ */
+export function composeWeights(category, weights) {
+  const strategy = COMPOSITION_STRATEGIES[category] || COMPOSITION_STRATEGIES.coverage;
+  return strategy(weights);
+}
+
 export class RegionRegistry {
   constructor() {
     this._regions = new Map(); // regionId → SurfaceRegion
