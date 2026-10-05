@@ -18,6 +18,14 @@
 // abstraction. That's a real future direction (several features would need
 // to depend on it before it's worth the conceptual overhead), not something
 // to force now.
+//
+// ── Relationship to differentialFrame.js ─────────────────────────────────────
+// This file owns F0 (a single tangent frame at a single point) and its
+// curvature. differentialFrame.js owns F1 = DF0 (how that frame changes
+// across the surface or through time) and re-exports everything in this
+// file alongside it, as the single documented "Differential Frame Service"
+// entry point (Isoline roadmap Tier 1.1). Nothing here needs to change for
+// that to be true — this file remains the implementation home for F0.
 
 /** Central-difference gradient of a 3D SDF at a point. Raw (unnormalized). */
 export function computeGradient3D(sdfFn, point, eps = 0.001) {

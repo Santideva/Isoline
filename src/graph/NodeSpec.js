@@ -35,7 +35,10 @@ export const PortDirection = {
  * same name (this is how temporal animation works).
  * @typedef {Object} ParamSpec
  * @property {string} name
- * @property {'number'|'vec2'|'select'|'string'} type
+ * @property {'number'|'vec2'|'select'|'string'|'json'} type  — 'json' is a
+ *   structured (array/object) value with no default GUI control yet; it is
+ *   still fully serialized/deserialized like any other param. Used by
+ *   embedNode's `guestConfigs` for per-sibling overrides.
  * @property {*}      default
  * @property {*}      [min]
  * @property {*}      [max]
@@ -469,16 +472,24 @@ export const NODE_TYPES = {
     timeVarying: false,
     ports: [
       { name: 'hostSdf',  type: PortType.SDF, dir: PortDirection.IN,  required: true,  default: null },
-      // guestSdf is now OPTIONAL. When left unconnected AND the host has
-      // a PAINTED (non-flood) Surface Region, this node uses the paint
+      // guestSdf is OPTIONAL and now MULTI — zero, one, or several
+      // guests may be connected. Zero connected AND the host has a
+      // PAINTED (non-flood) Surface Region: this node uses the paint
       // stroke itself as the source geometry (see the 'width' param
-      // below) — no guest shape needed at all. When guestSdf IS
-      // connected, behavior is unchanged: the guest is embedded via the
-      // host's tangent frame, confined by the painted/flooded region or
-      // the anchor disc. Flood-selected regions still REQUIRE a
-      // connected guest — that mode is specifically about placing an
-      // existing shape into a curvature-selected area.
-      { name: 'guestSdf', type: PortType.SDF, dir: PortDirection.IN,  required: false, default: null },
+      // below) — no guest shape needed at all. One or more connected:
+      // each becomes an independent sibling embedded via the host's own
+      // tangent frame (HSEG true-sibling composition — see
+      // src/hseg/multiGuestEmbedGeometry.js), confined by its OWN
+      // painted/flooded region (see the 'regionId' param and the
+      // guestConfigs param below) or its own anchor disc. Flood-selected
+      // regions still REQUIRE at least one connected guest — that mode is
+      // specifically about placing an existing shape into a curvature-
+      // selected area.
+      // NOTE: GLSL/ray-march rendering does not yet read this port as
+      // multi (deferred to the GLSL migration pass) — with more than one
+      // guest connected, GLSL will render only one of them while CPU/
+      // Marching Squares/STL export correctly composite all of them.
+      { name: 'guestSdf', type: PortType.SDF, dir: PortDirection.IN,  required: false, default: null, multi: true },
       { name: 'result',   type: PortType.SDF, dir: PortDirection.OUT, required: false, default: null },
     ],
     params: [
@@ -506,6 +517,9 @@ export const NODE_TYPES = {
       { name: 'regionId', type: 'number', default: 0, min: 0, max: 20, step: 1,
         advanced: true,
         hint: 'Target one of the host\'s ADDITIONAL named Surface Regions (see the host\'s card) instead of its single default painted mask. 0 = use the host\'s default mask (the usual case) — only set this above 0 when the host has multiple named regions and this decoration should be confined to one specific one.' },
+      { name: 'guestConfigs', type: 'json', default: [],
+        advanced: true,
+        hint: 'Per-guest overrides when more than one shape is wired into guestSdf, one entry per connection in port-connection order: { mode: "anchor"|"mask", anchorX, anchorY, anchorZ, regionId, operation, regionSize, depth, edgeSoftness, seamSmoothness }. The first guest falls back to this card\'s own top-level controls (above) when it has no entry here — only add entries for guests you want to configure independently. Never mutated in place by the evaluator — always replaced wholesale. Not yet editable from a dedicated UI section; edit via scene JSON or a future multi-guest panel.' },
     ],
   },
 

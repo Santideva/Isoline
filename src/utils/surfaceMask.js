@@ -204,8 +204,23 @@ export function evaluateMaskDistance(mask, pt) {
 
   if (mask.mode !== 'curvatureFlood' && samples.length >= 2) {
     const breakSet = new Set(mask.strokeBreaks || []);
-    for (let i = 0; i < samples.length - 1; i++) {
-      if (breakSet.has(i + 1)) continue;
+    for (let i = 0; i < samples.length; i++) {
+      const isStart = i === 0 || breakSet.has(i);
+      const isEnd = i === samples.length - 1 || breakSet.has(i + 1);
+      if (isStart && isEnd) {
+        // Isolated single-sample stroke (a dab, or a stroke left with one dot
+        // by a seam split): contribute as a point, matching the GLSL
+        // _maskDistanceGLSL and _evaluateSegmentedMask behaviour.
+        const s = samples[i];
+        const dx = pt.x - s.x, dy = pt.y - s.y, dz = pt.z - s.z;
+        const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+        if (dist < radius && dist < minDist) {
+          const nDotOffset = dist > 1e-6 ? (dx*s.nx + dy*s.ny + dz*s.nz) / dist : 0;
+          if (passesGate(nDotOffset)) minDist = dist;
+        }
+        continue;
+      }
+      if (isEnd) continue; // last sample of a multi-sample stroke: no outgoing segment
       const a = samples[i], b = samples[i + 1];
       const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
       const abLenSq = abx*abx + aby*aby + abz*abz;

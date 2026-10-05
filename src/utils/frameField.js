@@ -38,6 +38,14 @@
 // capping logic; if the unroll width in GLSLEvaluator's _generateEmbedNode
 // ever needs to change, change `maxFrames`'s default here and update that
 // unroll width to match, in the same commit.
+//
+// ── Relationship to differentialFrame.js ─────────────────────────────────────
+// This file's multi-frame blending is re-exported by differentialFrame.js
+// as part of the single consolidated "Differential Frame Service" entry
+// point (Isoline roadmap Tier 1.1), alongside F0 (differentialGeometry.js)
+// and F1/transport (differentialFrame.js's own functions). The
+// implementation stays here; nothing needs to move for that consolidation
+// to be real.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { computeLocalFrame, snapToNearestSurface, computeShapeOperator2x2 } from './differentialGeometry.js';
@@ -270,8 +278,22 @@ export function evaluateBlendedFrame(frames, p, h) {
     return { localX: lx, localY: ly, localZ: lz - sag };
   };
 
+  // Degenerate: no frame has meaningful support at this point (either no
+  // frame at all, or every frame's kernel weight has decayed to ~0 — the
+  // latter happens once `p` is farther than `h` from EVERY frame center,
+  // per wendlandC2's own compact-support property, or lands in the tiny
+  // shoulder just inside that boundary where accumulated weight is still
+  // numerically negligible). Signal this EXPLICITLY via `valid: false`
+  // rather than silently returning a single-frame fallback projection —
+  // that fallback's own T/B axes can produce a plausible-looking but
+  // MEANINGLESS localX/localY at long range along the frame's own normal
+  // (this is the root cause of a real bug: an antipodal point on a
+  // symmetric host coincidentally produced localX=localY=0 via exactly
+  // this path, which a caller's tangentialR<rs check then misread as
+  // "inside the region"). Every caller MUST check `valid` before trusting
+  // localX/localY/localZ.
   if (sumW < 1e-8 || !bestFrame) {
-    return bestFrame ? fallbackProjection(bestFrame) : { localX: 0, localY: 0, localZ: 0 };
+    return { localX: 0, localY: 0, localZ: 0, valid: false };
   }
 
   const invW = 1 / sumW;
@@ -280,9 +302,14 @@ export function evaluateBlendedFrame(frames, p, h) {
   const NrawLen = Math.sqrt((Nx*invW)**2 + (Ny*invW)**2 + (Nz*invW)**2);
   if (NrawLen < 1e-6) {
     // Blended normal collapsed — candidate frames face near-opposite
-    // directions here. Fall back rather than project onto an undefined
-    // normal.
-    return fallbackProjection(bestFrame);
+    // directions here (this is itself usually a symptom of blending
+    // frames that are too far apart relative to their own curvature, or
+    // a query point far outside every frame's intended neighborhood).
+    // Previously fell back to a SINGLE frame's own local projection —
+    // which is exactly the mechanism that produced a real, confirmed bug
+    // (see the sumW branch above for the full explanation). Signal
+    // degeneracy explicitly instead.
+    return { localX: 0, localY: 0, localZ: 0, valid: false };
   }
   const N = { x: (Nx*invW)/NrawLen, y: (Ny*invW)/NrawLen, z: (Nz*invW)/NrawLen };
 
@@ -331,5 +358,5 @@ export function evaluateBlendedFrame(frames, p, h) {
   const lz = dx*N.x + dy*N.y + dz*N.z;
   const sag = 0.5 * (Sxx*lx*lx + 2*Sxy*lx*ly + Syy*ly*ly);
 
-  return { localX: lx, localY: ly, localZ: lz - sag };
+  return { localX: lx, localY: ly, localZ: lz - sag, valid: true };
 }

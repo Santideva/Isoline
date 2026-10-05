@@ -2160,6 +2160,7 @@ function _isConvexPolygon(vertices) {
           // if this id was never shown.
           this.sceneManager.hideEmbedRegion(nodeId);
           this.sceneManager.hidePaintPreview(nodeId);
+          this.sceneManager.hideFrameFieldDebug(nodeId);
 
           // Invalidate shader caches so the next render reflects the deletion
           this.sceneManager._lastGLSLSource     = null;
@@ -2261,6 +2262,7 @@ function _isConvexPolygon(vertices) {
             this.sceneManager.glslEvaluator.destroyRegionsForNode(nodeId);
             this.sceneManager.hideEmbedRegion(nodeId);
             this.sceneManager.hidePaintPreview(nodeId);
+            this.sceneManager.hideFrameFieldDebug(nodeId);
         });
 
         // Clear selection — the deleted nodes no longer exist
@@ -3732,6 +3734,8 @@ function _isConvexPolygon(vertices) {
         this.sceneManager._embedRegionNodeIds.clear();
         this.sceneManager._paintPreviewNodeIds.clear();
         this.sceneManager._embedRegionCache?.clear();
+        this.sceneManager._frameFieldDebugNodeIds.clear();
+        this.sceneManager._frameFieldCache?.clear();
 
         // 4. Keep evaluators pointed at the live graph object
         this.sceneManager.evaluator.graph = this.stateStore.nodeGraph;
@@ -6978,12 +6982,49 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
                     `Open in your slicer (Cura, PrusaSlicer, Bambu Studio) to prepare for printing.`,
                     6000
                 );
-            } else {
-                this._showToast(
-                    `✗ STL export failed: ${result.error}`,
-                    6000
-                );
+                return;
             }
+
+            // Mesh generated successfully but failed the watertight/manifold
+            // check — a "needs your call" situation, not a hard failure (a
+            // shape poking outside the scan bounds is a common, legitimate
+            // cause, not necessarily broken construction). Ask, then
+            // re-export with force:true only if the user explicitly wants
+            // to proceed.
+            if (result.requiresConfirmation) {
+                const t = result.topology;
+                const proceed = confirm(
+                    `⚠ This mesh is NOT watertight:\n\n` +
+                    `  • ${t.boundaryEdgeCount} open boundary edge(s)\n` +
+                    (t.nonManifoldEdgeCount > 0 ? `  • ${t.nonManifoldEdgeCount} non-manifold edge(s)\n` : '') +
+                    (t.nonManifoldVertexCount > 0 ? `  • ${t.nonManifoldVertexCount} non-manifold vertex/vertices\n` : '') +
+                    `\nMost 3D-printing slicers (Cura, PrusaSlicer, Bambu Studio) require a closed, ` +
+                    `manifold mesh and will either reject this file or silently produce a broken print.\n\n` +
+                    `This often means the shape pokes outside the current scan bounds — try widening ` +
+                    `them in Render Settings first.\n\n` +
+                    `Export anyway?`
+                );
+                if (!proceed) {
+                    this._showToast('STL export cancelled — widen the scan bounds and try again, or export anyway next time.', 5000);
+                    return;
+                }
+                const forced = await this.sceneManager._exportSTL(resolution, null, { force: true });
+                if (forced.ok) {
+                    this._showToast(
+                        `✓ STL exported (not watertight — export forced) — ${forced.triangles.toLocaleString()} triangles, ` +
+                        `${forced.sizeKB.toLocaleString()} KB.`,
+                        6000
+                    );
+                } else {
+                    this._showToast(`✗ STL export failed: ${forced.error}`, 6000);
+                }
+                return;
+            }
+
+            this._showToast(
+                `✗ STL export failed: ${result.error}`,
+                6000
+            );
         }, 50);
     }
 

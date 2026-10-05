@@ -1,0 +1,128 @@
+(async function testTilingEmbedSingleFold() {
+  const results = [];
+  const check = (label, cond, extra = '') => {
+    results.push({ label, pass: !!cond, extra });
+    console.log(cond ? `✅ ${label}` : `❌ ${label} ${extra}`);
+  };
+
+  const sceneManager = window._sceneManager;
+  const stateStore = window._stateStore;
+  if (!sceneManager || !stateStore) {
+    console.error('testTilingEmbedSingleFold: window._sceneManager / window._stateStore not found.');
+    return;
+  }
+
+  const { buildTilingFoldFn } = await import('/src/utils/tilingFold.js');
+  function sphereSDF(p) { return Math.sqrt(p.x*p.x + p.y*p.y + p.z*p.z) - 0.6; }
+
+  const graph = stateStore.nodeGraph;
+  const evaluator = sceneManager.evaluator;
+
+  const tilingParams = {
+    lattice: 'square', periodX: 4, periodY: 4, periodZ: 4,
+    offsetX: 1.3, offsetY: 0.7, extent: 'infinite',
+    countX: 3, countY: 3, countZ: 1,
+  };
+  const foldFn = buildTilingFoldFn(tilingParams);
+
+  // ── Case A: no-guest stroke relief ────────────────────────────────────
+  graph.clear();
+  const sphereA = graph.addNode('sphere', { radius: 0.6 }, { x: 0, y: 0 });
+  const tilingA = graph.addNode('tilingNode', tilingParams, { x: 200, y: 0 });
+  graph.addEdge(sphereA.id, 'sdf', tilingA.id, 'sdf');
+  const embedA = graph.addNode('embedNode', {
+    operation: 'emboss', regionSize: 0.1, depth: 0.05, edgeSoftness: 0.25, seamSmoothness: 0,
+  }, { x: 400, y: 0 });
+  graph.addEdge(tilingA.id, 'result', embedA.id, 'hostSdf');
+  graph.updateNodeMask(tilingA.id, 'mode', 'geodesic');
+  graph.updateNodeMask(tilingA.id, 'samples', [
+    { x: 0.5, y: 0.5, z: 0, nx: 1, ny: 0, nz: 0, w: 1 },
+    { x: 0.6, y: 0.5, z: 0, nx: 1, ny: 0, nz: 0, w: 1 },
+  ]);
+  graph.updateNodeMask(tilingA.id, 'strokeBreaks', []);
+  graph.updateNodeMask(tilingA.id, 'strokeLengths', [0.1]);
+  graph.updateNodeMask(tilingA.id, 'falloffRadius', 0.05);
+  graph.updateNodeMask(tilingA.id, 'enabled', true);
+  const outputA = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+  graph.addEdge(embedA.id, 'result', outputA.id, 'sdf');
+
+  evaluator.graph = graph;
+  evaluator.invalidate();
+
+  const testPointA = { x: 1.9, y: -1.2, z: 0 }; // far from the painted stroke
+  const expectedA = sphereSDF(foldFn(testPointA));
+  const buggyA = sphereSDF(foldFn(foldFn(testPointA)));
+  check('Case A sanity: offset makes single-fold ≠ double-fold here', Math.abs(expectedA - buggyA) > 1e-6, `— single=${expectedA}, double=${buggyA}`);
+
+  let actualA = null;
+  try {
+    const r = evaluator.evaluate(embedA.id);
+    actualA = (r?.sdf || r?.result)(testPointA);
+    check('Case A: evaluate() did not throw', true);
+  } catch (e) { check('Case A: evaluate() did not throw', false, `— ${e.message}`); }
+  if (actualA !== null) {
+    check('Case A: matches single-fold (bug fixed)', Math.abs(actualA - expectedA) < 1e-6, `— got ${actualA}, expected ${expectedA}`);
+  }
+
+  // ── Case B: guest-projection embed ────────────────────────────────────
+  graph.clear();
+  const sphereB = graph.addNode('sphere', { radius: 0.6 }, { x: 0, y: 0 });
+  const tilingB = graph.addNode('tilingNode', tilingParams, { x: 200, y: 0 });
+  graph.addEdge(sphereB.id, 'sdf', tilingB.id, 'sdf');
+  const boxB = graph.addNode('box', { width: 0.1, height: 0.1, depth: 0.1 }, { x: 200, y: -200 });
+  const embedB = graph.addNode('embedNode', {
+    operation: 'emboss', anchorX: 0.1, anchorY: 0, anchorZ: 0,
+    regionSize: 0.1, depth: 0.05, edgeSoftness: 0.25, seamSmoothness: 0,
+  }, { x: 400, y: 0 });
+  graph.addEdge(tilingB.id, 'result', embedB.id, 'hostSdf');
+  graph.addEdge(boxB.id, 'sdf', embedB.id, 'guestSdf');
+  const outputB = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+  graph.addEdge(embedB.id, 'result', outputB.id, 'sdf');
+
+  evaluator.graph = graph;
+  evaluator.invalidate();
+
+  const testPointB = { x: -1.8, y: 1.6, z: 0 }; // far from the guest's tiny footprint
+  const expectedB = sphereSDF(foldFn(testPointB));
+  const buggyB = sphereSDF(foldFn(foldFn(testPointB)));
+  check('Case B sanity: offset makes single-fold ≠ double-fold here', Math.abs(expectedB - buggyB) > 1e-6);
+
+  let actualB = null;
+  try {
+    const r = evaluator.evaluate(embedB.id);
+    actualB = (r?.sdf || r?.result)(testPointB);
+    check('Case B: evaluate() did not throw', true);
+  } catch (e) { check('Case B: evaluate() did not throw', false, `— ${e.message}`); }
+  if (actualB !== null) {
+    check('Case B: matches single-fold (bug fixed)', Math.abs(actualB - expectedB) < 1e-6, `— got ${actualB}, expected ${expectedB}`);
+  }
+
+  // ── Regression: non-tiling host unaffected ────────────────────────────
+  graph.clear();
+  const sphereC = graph.addNode('sphere', { radius: 1 }, { x: 0, y: 0 });
+  const boxC = graph.addNode('box', { width: 0.3, height: 0.3, depth: 0.3 }, { x: 200, y: -200 });
+  const embedC = graph.addNode('embedNode', {
+    operation: 'emboss', anchorX: 1, anchorY: 0, anchorZ: 0,
+    regionSize: 0.5, depth: 0.3, edgeSoftness: 0.25, seamSmoothness: 0,
+  }, { x: 400, y: 0 });
+  graph.addEdge(sphereC.id, 'sdf', embedC.id, 'hostSdf');
+  graph.addEdge(boxC.id, 'sdf', embedC.id, 'guestSdf');
+  const outputC = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+  graph.addEdge(embedC.id, 'result', outputC.id, 'sdf');
+
+  evaluator.graph = graph;
+  evaluator.invalidate();
+
+  try {
+    const r = evaluator.evaluate(embedC.id);
+    const fn = r?.sdf || r?.result;
+    const far = { x: 0, y: 0, z: -3 };
+    const val = fn(far);
+    const expectedPlain = Math.sqrt(far.x**2 + far.y**2 + far.z**2) - 1;
+    check('Regression: non-tiling embed unaffected', Math.abs(val - expectedPlain) < 1e-6, `— got ${val}, expected ${expectedPlain}`);
+  } catch (e) { check('Regression: non-tiling embed unaffected', false, `— ${e.message}`); }
+
+  graph.clear();
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== testTilingEmbedSingleFold: ${passed}/${results.length} passed ===`);
+})();

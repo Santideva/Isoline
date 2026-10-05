@@ -34,18 +34,77 @@
 // All JS numbers go through _f(v) which guarantees a GLSL float literal
 // (always has a decimal point, non-finite values become 1e10).
 // ─────────────────────────────────────────────────────────────────────────────
-import { isIdentityTransform, applyForwardTransform3D } from '../utils/transform3D.js';
+import { isIdentityTransform, applyForwardTransform3D, applyInverseTransform3D } from '../utils/transform3D.js';
 import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius, computeTotalArcLength, estimateDesiredMaskSampleCount } from '../utils/surfaceMask.js';
 import { NodeEvaluator } from '../graph/NodeEvaluator.js';
+import { buildAnchorEmbedChildAndRegion } from '../hseg/guestProjectionGeometry.js';
+import { buildMaskEmbedChildAndRegion } from '../hseg/maskGuestProjectionGeometry.js';
+import { buildStrokeReliefGeometryNode, buildStrokeReliefChildAndRegion } from '../hseg/strokeReliefGeometry.js';
+import { createGeometryNode } from '../hseg/GeometryNode.js';
+import { normalize, analyzeDifferential, analyzeBounds, analyzeCSE, deriveRegionBounds } from '../hseg/HSEGCompiler.js';
+import { emitEmbedGLSL, emitStrokeReliefGLSL, HSEG_GLSL_MAX_EMBED_FRAMES } from '../hseg/glslEmbedBackend.js';
+import { emitPeriodicFoldGLSL, emitHostTransformPrefixGLSL } from '../hseg/glslPeriodicFoldBackend.js';
+import { buildPeriodicFoldHostNode, buildPeriodicFoldRoot } from '../hseg/periodicFoldGeometry.js';
+import { buildTilingFoldFn, foldMaskSamplesForTiling, certifySeamClearance, warnOnce } from '../utils/tilingFold.js';
 import { buildAdaptiveFrameField, evaluateBlendedFrame, defaultFrameBandwidth } from '../utils/frameField.js';
 import { RegionRegistry } from '../graph/RegionRegistry.js';
 
+
+// Task 1 (HSEG compiler/render unification) — a shared, harmless stub
+// passed as hostSDF/guestSDF whenever GLSLEvaluator constructs a REAL
+// HSEG GeometryNode tree purely so HSEGCompiler.normalize()/analyze*()
+// can inspect it. GLSLEvaluator generates shader TEXT; it never runs an
+// SDF on the CPU to do so, and normalize() only ever reads a node's
+// .semantic tag — it never calls .geometry/.mapper/.test. If this is
+// ever actually invoked, that means some code path is evaluating an
+// HSEG tree GLSLEvaluator built for inspection only, which is a real
+// bug — hence the loud throw rather than a silent 0.
+function _hsegStubSDF() {
+  throw new Error(
+    'GLSLEvaluator: HSEG construction stub SDF was invoked — this should never happen during shader ' +
+    'generation. Stub SDFs exist only so normalize()/analyze() have a valid callable to inspect; they are ' +
+    'never meant to be evaluated.'
+  );
+}
+
+// Task 2.3 (4b GLSL-nesting safety cap) — an embedNode's guest block
+// unrolls GLSL_EMBED_MAX_FRAMES frame slots per guest. Chaining embeds
+// host→host (this embed's hostSdf wired to ANOTHER embed's result)
+// multiplies, not adds, that unrolled cost: evaluating the outer embed's
+// blend may call all the way down through every inner embed's own
+// blend. 2.1/2.2 already proved arbitrary-depth nesting is CORRECT at
+// the CPU level — this cap says nothing about correctness. It exists so
+// a user who chains many embeds gets a loud, specific warning at the
+// point the cost is actually incurred (shader generation), instead of a
+// multi-minute ANGLE compile or an opaque driver failure discovered
+// later. See _computeEmbedHostChainDepth below for what "depth" means
+// here (host→host chain length only — NOT guest-on-guest, a different
+// question with different cost characteristics, out of this cap's
+// scope).
+const EMBED_HOST_CHAIN_DEPTH_CAP = 3;
 
 // Fixed-slot GLSL array sizes a mask can be baked into. Tiered rather
 // than a single constant so the shader only recompiles when crossing a
 // tier boundary at a deliberate commit (stroke release / flood click),
 // never mid-drag — see _resolveMaskGlslTier below.
 const GLSL_MASK_TIERS = [8, 16, 24, 32, 48, 64];
+
+// Embed frame-field unroll width for GLSL. Shared by _generateEmbedNode's
+// MAX_EMBED_FRAMES local (kept in sync with this constant — see that
+// local's own comment for the ANGLE compile-time rationale) and by
+// _computeEmbedFrameField's call into buildAdaptiveFrameField below.
+// Bandwidth for the Wendland blend is a function of frame COUNT — asking
+// buildAdaptiveFrameField for more frames than the shader actually
+// unrolls silently tightens the kernel's support radius below what the
+// unrolled frames can cover, producing gaps (no embedding effect at all,
+// not just a coarser one) outside their support. See _computeEmbedFrameField
+// for the full explanation.
+// Single source of truth now lives in glslEmbedBackend.js — both the
+// legacy unroll width and the HSEG backend's unroll width MUST agree
+// (same hard ANGLE compile-time constraint), so this is a structural
+// import rather than two separately-declared constants kept in sync by
+// convention.
+const GLSL_EMBED_MAX_FRAMES = HSEG_GLSL_MAX_EMBED_FRAMES;
 
 function _forwardRotateDirectionGLSL(dir, t) {
   const rx = t.rotateX ?? 0, ry = t.rotateY ?? 0, rz = t.rotateZ ?? 0;
@@ -135,6 +194,37 @@ export class GLSLEvaluator {
     // Backed by RegionRegistry as of Step 2 — see _getOrCreateMaskRegion
     // and destroyRegionsForNode below.
     this._maskRegionIds = new Map(); // hostNodeId → regionId
+
+    // 'legacy' | 'hseg' — see HSEG_GLSL_Remaining_Tasks step 5. Default
+    // is now 'hseg'. Non-tiling paths (stroke-relief, anchor-guest,
+    // mask-guest, nested, multi-guest) are pixel-proven against a broad
+    // camera/parameter corpus (Task 4.0: 26/26 equivalent, divergences
+    // documented). Tiling paths (fold, isoOffset, host transform/mapper,
+    // anchor-guest and mask-guest frame/mask coordinate spaces, seam
+    // crossing) are each fixed and verified against targeted
+    // hand-built scenes, not a broad pixel sweep — real but narrower
+    // evidence than the non-tiling corpus.
+    //
+    // 'legacy' remains fully reachable by explicit assignment — not
+    // deleted (a separate, later step) — so any problem this gate's
+    // narrower tiling coverage missed has an immediate one-line
+    // rollback: set this back to 'legacy'.
+    //
+    this.glslEvaluationMode = 'hseg';
+
+    // Narrow, explicit interface into this evaluator's own stateful GLSL-
+    // generation services — see glslEmbedBackend.js's module header for
+    // the separation this maintains: that file decides WHAT GLSL
+    // semantics to emit; this ctx supplies HOW GLSLEvaluator's own
+    // uniform/mask-function machinery works. Never pass `this` directly —
+    // that would make the separation cosmetic.
+    this._hsegGlslCtx = {
+      f: (n) => this._f(n),
+      uniformFloat: (nodeLike, key, value) => this._uniformFloat(nodeLike, key, value),
+      maskFieldFn: (hostNode, mask, cacheKey) => this._maskFieldGLSL(hostNode, mask, cacheKey),
+      maskDistFn: (hostNode, mask, cacheKey) => this._maskDistanceGLSL(hostNode, mask, cacheKey),
+      fnName: (id) => this._fnName(id),
+    };
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
@@ -666,6 +756,41 @@ float ${fn}(float d) { return d; }`;
   }
 
   /**
+   * Count how many CONSECUTIVE embedNode ancestors precede `nodeId` via
+   * its own 'hostSdf' edge — i.e. how deep a host→host→host chain of
+   * embeds this node sits at the bottom of. Returns 0 for the ordinary,
+   * single-level case (this embed's host is NOT itself an embedNode).
+   *
+   * Deliberately only walks 'hostSdf' edges. A guest-on-guest chain
+   * (embed A's guestSdf wired from another embed's result) is a
+   * different question with different GLSL cost characteristics — see
+   * EMBED_HOST_CHAIN_DEPTH_CAP's own comment for why host→host
+   * specifically is the multiplicative-cost case this cap addresses.
+   *
+   * Defensive cycle guard included even though NodeGraph.addEdge already
+   * rejects cycles at edge-creation time — same belt-and-suspenders
+   * posture NodeEvaluator's own `_resolving` set takes for the identical
+   * reason (defense against some future path that mutates graph.edges
+   * directly, bypassing addEdge).
+   */
+  _computeEmbedHostChainDepth(nodeId) {
+    let depth = 0;
+    let currentId = nodeId;
+    const visited = new Set();
+    while (true) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      const hostEdge = this.graph.getIncomingEdge(currentId, 'hostSdf');
+      if (!hostEdge) break;
+      const hostNode = this.graph.nodes.get(hostEdge.fromNode);
+      if (!hostNode || hostNode.type !== 'embedNode') break;
+      depth++;
+      currentId = hostNode.id;
+    }
+    return depth;
+  }
+
+  /**
    * embedNode — implements the EmbeddingMapper contract from
    * GeometryMapper.js directly in GLSL (GLSL has no dynamic dispatch, so
    * the map(ctx) pattern that class documents has to be emitted as literal
@@ -684,7 +809,7 @@ float ${fn}(float d) { return d; }`;
    * collapsed to a 1D line along the normal). This is also cheaper than
    * before: no per-pixel gradient recomputation, just one fixed frame.
    */
-  _generateEmbedNode(node) {
+    _generateEmbedNode(node) {
     const fn = this._fnName(node.id);
     const p  = node.params;
 
@@ -697,23 +822,41 @@ float ${fn}(float d) { return d; }`;
       return this._fallback3D(fn, node.id, 'embedNode requires a 3D host');
     }
 
-    // guestSdf is OPTIONAL. When nothing is wired into it AND the host has
-    // a PAINTED (non-flood) Surface Region, the painted stroke itself
-    // becomes the geometry (no guest shape evaluated at all). Flood mode
-    // still REQUIRES a connected guest.
-    const guestFn = this._resolveInputFn(node, 'guestSdf');
-    const edgeG = this.graph.getIncomingEdge(node.id, 'guestSdf');
-    const guestNode = edgeG ? this.graph.nodes.get(edgeG.fromNode) : null;
-    if (guestNode && !this._nodeOutputIs3D(guestNode)) {
-      console.warn(`embedNode ${node.id}: guest must be a 3D solid if connected.`);
-      return this._fallback3D(fn, node.id, 'embedNode requires a 3D guest when one is connected');
+    // Task 2.3 — surface the compile-cost risk of a deep host→host embed
+    // chain AT THE POINT IT'S ACTUALLY INCURRED (shader generation), per
+    // the completion plan's "not silently degrading at the GLSL layer"
+    // requirement. This warns; it does not block generation — a hard
+    // block belongs at the graph-editing layer (NodeCanvas, when the
+    // user wires the edge that would create the (cap)-th level), which
+    // is a separate follow-up since this pass doesn't have that file's
+    // content to diff against.
+    const hostChainDepth = this._computeEmbedHostChainDepth(node.id);
+    if (hostChainDepth >= EMBED_HOST_CHAIN_DEPTH_CAP) {
+      console.warn(
+        `embedNode ${node.id}: this embed sits ${hostChainDepth} levels deep in a host→host embed chain, ` +
+        `at or beyond the current safety cap of ${EMBED_HOST_CHAIN_DEPTH_CAP}. Each nested level multiplies ` +
+        `(not adds) GLSL frame-blend unroll cost — expect slow shader compilation and, past some point, a ` +
+        `compile failure or driver instruction-count limit. Consider combining decorations as SIBLINGS on ` +
+        `one host (embedNode's multi-guest support) instead of chaining host→host.`
+      );
     }
 
-    // Step 5 — resolve WHICH mask this embed reads: the host's single
-    // default paint mask (regionId 0, unchanged legacy behavior), or one
-    // of the host's ADDITIONAL named regions (see NodeGraph.addRegion).
-    // Every subsequent `hostNode.mask` reference in this function now
-    // goes through `targetMask` instead.
+    // MULTI-GUEST resolution — mirrors NodeEvaluator's own migrated
+    // sibling construction exactly (same getAllIncomingEdges call, same
+    // guestConfigs[i] convention, same "guest 0 falls back to this
+    // card's own top-level params when it has no explicit config entry"
+    // rule — that's what keeps every pre-existing single-guest saved
+    // scene rendering byte-identical to before this change).
+    const guestEdges = this.graph.getAllIncomingEdges(node.id, 'guestSdf');
+    for (const edge of guestEdges) {
+      const gNode = this.graph.nodes.get(edge.fromNode);
+      if (gNode && !this._nodeOutputIs3D(gNode)) {
+        console.warn(`embedNode ${node.id}: guest must be a 3D solid if connected.`);
+        return this._fallback3D(fn, node.id, 'embedNode requires a 3D guest when one is connected');
+      }
+    }
+    const guestFn = guestEdges.length > 0 ? this._fnName(guestEdges[0].fromNode) : null;
+
     const targetMask = node.params.regionId > 0
       ? (hostNode?.regions?.find(r => r.id === node.params.regionId) ?? null)
       : hostNode?.mask;
@@ -725,10 +868,77 @@ float ${fn}(float d) { return d; }`;
     const isPaintMaskGLSL = useMaskFrames && targetMask.mode !== 'curvatureFlood';
 
     const hostIsTiling = hostNode && hostNode.type === 'tilingNode';
+    // LEGACY fold/host resolution — UNCHANGED, frozen exactly as before
+    // Task 3.4, since 'legacy' mode's inline GLSL formulas are the
+    // equivalence baseline Task 4 will delete outright once 'hseg' mode
+    // is proven and made default. Still carries the same double-fold bug
+    // Task 3.3 fixed on the CPU side (hostFn here is the tiling node's
+    // OWN self-folding generated function, and tilingFoldGLSL folds a
+    // SECOND time before calling it) — deliberately NOT fixed here; see
+    // this method's 'hseg' branches below for the corrected construction.
     const tilingFoldGLSL = hostIsTiling ? this._buildTilingFoldGLSL(hostNode) : null;
 
+    // Task 3.4 (4c-narrow GLSL migration) — 'hseg'-mode-only resolution of
+    // the tiling node's OWN 'sdf' INPUT function (the unfolded
+    // representative tile), mirroring NodeEvaluator.js's identical
+    // tilingBaseSDF/useTilingHSEG resolution from Task 3.3. Only used by
+    // the 'hseg' branches below; the legacy resolution above is untouched.
+    // Unfolded base tile WITH the tiling node's isoOffset applied (see the
+    // matching NodeEvaluator fix). When the offset is nonzero, a tiny
+    // wrapper function carries it; it is prepended to this node's emitted
+    // text (declared before use, same string).
+    // CORRECTED — see periodicFoldGeometry.js and glslPeriodicFoldBackend.js
+    // (emitHostTransformPrefixGLSL) headers. The tiling node's own
+    // transform must run BEFORE folding, not after — that half is now
+    // emitted separately as tilingHostTransformPrefixGLSL below, and
+    // prepended to whichever fold text is ultimately used at both call
+    // sites (search this file for "tilingHostTransformPrefixGLSL +").
+    // tilingHostWrapperGLSL below carries only the VALUE half (iso,
+    // tiling's own mapper, tiling's own scale) — applied to a point that
+    // is, by construction, always already folded and transform-corrected.
+    const rawBaseFnName = hostIsTiling ? this._resolveInputFn(hostNode, 'sdf') : null;
+    let baseHostFnForTilingHSEG = rawBaseFnName;
+    let tilingHostWrapperGLSL = '';
+    let tilingHostTransformPrefixGLSL = '';
+    if (rawBaseFnName) {
+      const tEdge = this.graph.getIncomingEdge(hostNode.id, 'sdf');
+      const tBase = tEdge ? this.graph.nodes.get(tEdge.fromNode) : null;
+      const isCurveBase = !!tBase && ['lineSegment', 'triangle', 'arc'].includes(tBase.type);
+      const iso = hostNode.params.isoOffset ?? (isCurveBase ? 0.15 : 0);
+
+      const tilingMapperInfo = this._resolveMapperInfo(hostNode, 'mapper');
+      const tilingMapFn = tilingMapperInfo?.fnName || null;
+      const rawTilingScale = hostNode.transform?.scale ?? 1;
+      const safeTilingScale = Math.abs(rawTilingScale) > 1e-6 ? rawTilingScale : 1e-6;
+      const needsValueWrap = iso !== 0 || !!tilingMapFn || Math.abs(safeTilingScale - 1) > 1e-9;
+
+      if (needsValueWrap) {
+        baseHostFnForTilingHSEG = `${fn}_tileHostVal`;
+        let mapLine = '';
+        if (tilingMapFn && tilingMapperInfo.lipschitz !== null) {
+          const Lval = this._f(Math.max(tilingMapperInfo.lipschitz, 1e-6));
+          mapLine = `d = ${tilingMapFn}(d); d = d / ${Lval};`;
+        } else if (tilingMapFn) {
+          mapLine = `d = ${tilingMapFn}(d);`;
+        }
+        tilingHostWrapperGLSL = `// tiling host VALUE wrapper (iso-correction + own mapper + own scale) for embedNode ${node.id} — called on the ALREADY folded+transform-corrected point
+float ${baseHostFnForTilingHSEG}(vec3 p) {
+  float d = ${rawBaseFnName}(p)${iso !== 0 ? ` - ${this._f(iso)}` : ''};
+  ${mapLine}
+  return d * ${this._f(safeTilingScale)};
+}
+`;
+      }
+
+      if (!isIdentityTransform(hostNode.transform)) {
+        tilingHostTransformPrefixGLSL = emitHostTransformPrefixGLSL(hostNode.transform, this._hsegGlslCtx);
+      }
+    }
+    const useTilingHSEGForGLSL = hostIsTiling && !!rawBaseFnName;
+    const tilingFoldFnForGLSL = useTilingHSEGForGLSL ? buildTilingFoldFn(hostNode.params) : null;
+
     // ── NO-GUEST STROKE-RELIEF PATH ─────────────────────────────────────
-    if (!guestFn) {
+    if (guestEdges.length === 0) {
       if (!isPaintMaskGLSL) {
         return `// embedNode ${node.id}  (no guest, no paint — passthrough)
 float ${fn}(vec3 p) {
@@ -736,16 +946,127 @@ float ${fn}(vec3 p) {
 }`;
       }
 
-      const maskDistFnName = this._maskDistanceGLSL(hostNode, targetMask, maskCacheKey);
+      // Each mode only generates the mask-distance function it actually calls.
+      // Previously both variants were always emitted, so the unused one still
+      // added a GLSL function plus its uniform arrays to the shader.
+      const isLegacyMode = this.glslEvaluationMode === 'legacy';
+      const maskDistFnName = isLegacyMode
+        ? this._maskDistanceGLSL(hostNode, targetMask, maskCacheKey)
+        : null;
+
+      // 'hseg'-mode-only: the mask's sample positions are local
+      // pre-transform coordinates, never folded — fold them into the
+      // representative tile the SAME way the query point is, so a stroke
+      // painted more than one period away actually matches. Kept
+      // SEPARATE from maskDistFnName above, which 'legacy' mode's own
+      // (frozen, double-fold-prone) formula below still uses unchanged.
+      const hsegTargetMask = useTilingHSEGForGLSL
+        ? foldMaskSamplesForTiling(targetMask, tilingFoldFnForGLSL)
+        : targetMask;
+      const hsegMaskCacheKey = useTilingHSEGForGLSL ? `${maskCacheKey}:tileFold` : maskCacheKey;
+      const hsegMaskDistFnName = isLegacyMode
+        ? null
+        : this._maskDistanceGLSL(hostNode, hsegTargetMask, hsegMaskCacheKey);
+
+      if (this.glslEvaluationMode === 'hseg') {
+        // Build the REAL HSEG stroke-relief tree via the SAME production
+        // function NodeEvaluator.js's CPU no-guest branch calls
+        // (buildStrokeReliefGeometryNode / buildStrokeReliefChildAndRegion)
+        // — not a second, hand-rolled construction sourced directly from
+        // node.params. hostSDF is a stub where a real one can't cheaply be
+        // resolved: the tree is only normalize()'d here, never evaluated,
+        // and normalize() never calls .geometry()/.test(), only ever
+        // reads each node's .semantic tag.
+        const strokeParams = {
+          operation: p.operation ?? 'emboss', width: p.width, depth: p.depth,
+          edgeSoftness: p.edgeSoftness, seamSmoothness: p.seamSmoothness,
+        };
+        // Resolve the REAL CPU host function via a throwaway local
+        // evaluator. NOTE: for a tiling host this intentionally resolves
+        // the SELF-FOLDING evaluator (NodeEvaluator's own tilingNode
+        // case) — fine here, since this function is never actually
+        // called; only its identity as "a real callable" matters for the
+        // (unused) hostAdapter wiring below.
+        let realHostFn = _hsegStubSDF;
+        try {
+          const tempEval = new NodeEvaluator(this.graph);
+          const hostEvalResult = edgeH ? tempEval.evaluate(edgeH.fromNode) : null;
+          const fn = hostEvalResult?.sdf || hostEvalResult?.result;
+          if (typeof fn === 'function') realHostFn = fn;
+        } catch (e) { /* fall through — keep stub */ }
+
+        const sourceDescriptor = { hostNodeId: hostNode?.id ?? null, regionId: node.params.regionId ?? 0 };
+
+        let strokeIR = null;
+        let hostFnNameForEmission = hostFn;      // default: non-tiling — unchanged
+        let tilingFoldGLSLForEmission = null;    // default: non-tiling — no fold prelude
+
+        try {
+          if (useTilingHSEGForGLSL) {
+            // Task 3.4 fix, mirroring Task 3.3's identical CPU-side fix:
+            // wrap the relief child+region as a child of a periodicFold-
+            // tagged host node (buildPeriodicFoldHostNode), built from
+            // the tiling node's OWN 'sdf' input — the UNFOLDED base
+            // shape — rather than folding a second time and then calling
+            // the tiling node's ALREADY-self-folding function (the bug
+            // this fixes; see periodicFoldGeometry.js's and
+            // glslPeriodicFoldBackend.js's own headers).
+            const { node: reliefNode, region: reliefRegion } =
+              buildStrokeReliefChildAndRegion(realHostFn, hsegTargetMask, strokeParams, sourceDescriptor);
+            const foldedHostNode = buildPeriodicFoldHostNode(realHostFn, hostNode.params, [{ node: reliefNode, region: reliefRegion }], 8);
+            const periodicEvaluatorFn = buildPeriodicFoldRoot(foldedHostNode, realHostFn);
+            strokeIR = normalize(periodicEvaluatorFn._hsegTree);
+            analyzeDifferential(strokeIR);
+            analyzeBounds(strokeIR);
+            analyzeCSE(strokeIR);
+
+            // Read the fold's own tagged parameters back OFF THE IR — the
+            // actual "renderer consumes IR" step for the fold itself.
+            const foldIRParams = strokeIR?.children?.[0]?.node?.mapper?.parameters;
+            tilingFoldGLSLForEmission = tilingHostTransformPrefixGLSL + (foldIRParams
+              ? emitPeriodicFoldGLSL(foldIRParams, this._hsegGlslCtx)
+              : this._buildTilingFoldGLSL(hostNode)); // fallback if the IR pass failed — keep rendering rather than blank out
+            hostFnNameForEmission = baseHostFnForTilingHSEG;
+          } else {
+            const strokeEvaluator = buildStrokeReliefGeometryNode(realHostFn, targetMask, strokeParams, sourceDescriptor);
+            strokeIR = normalize(strokeEvaluator._hsegTree);
+            analyzeDifferential(strokeIR);
+            analyzeBounds(strokeIR);
+            analyzeCSE(strokeIR);
+          }
+        } catch (e) {
+          console.error(`GLSLEvaluator: HSEG stroke-relief compiler passes failed for embedNode ${node.id} — ${e.message}`);
+          if (useTilingHSEGForGLSL) {
+            tilingFoldGLSLForEmission = tilingHostTransformPrefixGLSL + this._buildTilingFoldGLSL(hostNode);
+            hostFnNameForEmission = baseHostFnForTilingHSEG;
+          }
+        }
+        this._lastEmbedHSEGIR = this._lastEmbedHSEGIR || new Map();
+        this._lastEmbedHSEGIR.set(node.id, strokeIR);
+
+        // Structural fields read straight off the normalized IR's tagged
+        // geometry (kind 'strokeRelief'). Under useTilingHSEGForGLSL the
+        // relief node sits one level deeper (behind the periodicFold
+        // host), so the lookup path differs between the two branches.
+        const reliefIRNode = useTilingHSEGForGLSL
+          ? strokeIR?.children?.[0]?.node?.children?.[0]?.node
+          : strokeIR?.children?.[0]?.node;
+        const irGeom = reliefIRNode?.geometry?.parameters ?? strokeParams;
+
+        return tilingHostWrapperGLSL + emitStrokeReliefGLSL({
+          nodeId: node.id, fnName: fn, hostFnName: hostFnNameForEmission, tilingFoldGLSL: tilingFoldGLSLForEmission,
+          operation: irGeom.operation ?? 'emboss', width: irGeom.width, depth: irGeom.depth,
+          edgeSoftness: irGeom.edgeSoftness, seamSmoothness: irGeom.seamSmoothness,
+          maskDistFnName: hsegMaskDistFnName,
+        }, this._hsegGlslCtx);
+      }
+
       const opStroke = p.operation ?? 'emboss';
       const wStroke = this._uniformFloat(node, 'embedStrokeWidth', Math.max(p.width ?? 0.06, 1e-4));
       const dStroke = this._uniformFloat(node, 'embedDepth', Math.max(p.depth ?? 0.08, 1e-4));
       const softStroke = Math.min(Math.max(p.edgeSoftness ?? 0.15, 0), 0.9);
       const seamStroke = this._uniformFloat(node, 'embedStrokeSeamSm', p.seamSmoothness ?? 0);
 
-      // Same raw-relief, sign-handled-only-by-combiner pattern as the
-      // CPU path (see NodeEvaluator.js's identical comment) — relief is
-      // NEVER pre-negated by operation; only the combine step differs.
       const combineCallStroke = opStroke === 'engrave'
         ? `(-rUnion(-dHost, relief, ${seamStroke}))`
         : `rUnion(dHost, relief, ${seamStroke})`;
@@ -774,94 +1095,342 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
 }`;
     }
 
-    // ── GUEST-PROJECTION PATH ────────────────────────────────────────────
-    // CPU/GLSL PARITY FIX: NodeEvaluator's embedNode case only overrides w
-    // via evaluateMaskAt() when hostMask.mode !== 'curvatureFlood' — for
-    // curvatureFlood it deliberately leaves w to the tangential/depth
-    // radial falloff (wT*wD) instead, since a flood selection's shape is
-    // already encoded in WHICH points became mask samples, not in a
-    // separate coverage function. This GLSL version applied the mask
-    // function UNCONDITIONALLY regardless of mode — the actual cause of
-    // the CPU-says-no-effect / GPU-shows-an-effect divergence measured by
-    // window.__torusDiag.inspectEmbed(). Matched to CPU's behavior here.
-    const embedMaskFnName = (useMaskFrames && targetMask.mode !== 'curvatureFlood')
-      ? this._maskFieldGLSL(hostNode, targetMask, maskCacheKey)
+    // ── GUEST-PROJECTION PATH: per-guest resolution ─────────────────────
+    // ONE NodeEvaluator shared across every guest's frame-field sampling
+    // (unchanged — still needed the first time a frame field isn't yet
+    // cached in RegionRegistry). It is NO LONGER used for bounds
+    // derivation — see below.
+    const sharedTempEval = new NodeEvaluator(this.graph);
+    const guestConfigsParam = Array.isArray(p.guestConfigs) ? p.guestConfigs : [];
+
+    // Real HSEG {node,region} pairs, one per guest, in the SAME order as
+    // perGuest below (both built in the same .map() pass, one push per
+    // guest that isn't skipped) — collected so the tree built from them
+    // is a genuine GeometryNode tree the compiler can normalize()/analyze,
+    // not a description reconstructed after the fact from perGuest's
+    // flat fields.
+    const guestChildPairs = [];
+
+    const perGuest = guestEdges.map((edge, i) => {
+      const guestFnName = this._fnName(edge.fromNode);
+      const cfg = guestConfigsParam[i] ?? (i === 0 ? {
+        mode: useMaskFrames ? 'mask' : 'anchor',
+        anchorX: p.anchorX, anchorY: p.anchorY, anchorZ: p.anchorZ,
+        regionId: node.params.regionId ?? 0,
+      } : { mode: 'anchor', anchorX: 0, anchorY: 0, anchorZ: 0 });
+
+      if (cfg.mode !== 'anchor' && cfg.mode !== 'mask') {
+        console.warn(`embedNode ${node.id}: guestConfigs[${i}].mode must be 'anchor' or 'mask' (got ${JSON.stringify(cfg.mode)}) — skipping this guest in GLSL.`);
+        return null;
+      }
+
+      const gParams = {
+        operation: cfg.operation ?? p.operation ?? 'emboss',
+        regionSize: cfg.regionSize ?? (p.regionSize ?? 1.0),
+        depth: cfg.depth ?? (p.depth ?? 0.3),
+        edgeSoftness: cfg.edgeSoftness ?? (p.edgeSoftness ?? 0.25),
+        seamSmoothness: cfg.seamSmoothness ?? (p.seamSmoothness ?? 0),
+      };
+
+      // Per-GUEST cache key (`node.id:g${i}`) — NOT node.id alone. Reusing
+      // one cache key across multiple guests on the same embed node would
+      // mean guest 1's frame field silently overwrites/reuses guest 0's
+      // cached entry, exactly the bug already found and fixed once on the
+      // CPU side (NodeEvaluator's own _embedRegionIds keying) — same fix,
+      // applied here for the identical reason.
+      const glslCacheKey = `${node.id}:g${i}`;
+
+      if (cfg.mode === 'mask') {
+        const gMaskRaw = (cfg.regionId ?? 0) > 0
+          ? (hostNode?.regions?.find(r => r.id === cfg.regionId) ?? null)
+          : hostNode?.mask;
+        if (!maskHasContent(gMaskRaw)) return null; // nothing painted for THIS guest — skip it, don't throw
+
+        // Gated on ACTUAL mode, same reasoning as the anchor-mode fix
+        // above — this must never change what 'legacy' mode emits.
+        const useLocalTilingSpaceMask = this.glslEvaluationMode === 'hseg' && useTilingHSEGForGLSL;
+
+        // CORRECTED: gMaskRaw's sample positions are LOCAL, PRE-FOLD
+        // coordinates (masks are always recorded in a node's own local
+        // space — see NodeEvaluator._applyNodeTransform's identical mask-
+        // query convention) but were never folded into the representative
+        // tile. Fold them here, the same way the no-guest stroke-relief
+        // path already does via foldMaskSamplesForTiling. hostTransform is
+        // set to null in that case: a folded-space host has no "parent
+        // space" of its own left to forward-project frames into — see
+        // _buildLocalTilingBaseSDF's own header for the matching reasoning
+        // on the host-function side.
+        const gMask = useLocalTilingSpaceMask
+          ? foldMaskSamplesForTiling(gMaskRaw, tilingFoldFnForGLSL)
+          : gMaskRaw;
+        const hostTransform = useLocalTilingSpaceMask ? null : hostNode.transform;
+
+        let maskFootprintRadius = 0;
+        {
+          let mcx = 0, mcy = 0, mcz = 0;
+          gMask.samples.forEach(s => { mcx += s.x; mcy += s.y; mcz += s.z; });
+          const sN = gMask.samples.length || 1;
+          mcx /= sN; mcy /= sN; mcz /= sN;
+          let maxDist = 0;
+          gMask.samples.forEach(s => {
+            const dx = s.x - mcx, dy = s.y - mcy, dz = s.z - mcz;
+            const d = Math.sqrt(dx*dx + dy*dy + dz*dz);
+            if (d > maxDist) maxDist = d;
+          });
+          const domePad = computeMaskDomeRadius(gMask.samples, gMask.falloffRadius);
+          // hostScale forward-multiply is a no-op here under
+          // useLocalTilingSpaceMask (hostTransform is null) — folded mask
+          // samples already live in the SAME local units tilingBaseSDF/
+          // foldedP use, matching computeMaskFootprintRadius's own
+          // null-hostTransform convention.
+          const hostScale = Math.abs(hostTransform?.scale ?? 1);
+          maskFootprintRadius = (maxDist + domePad) * (hostScale > 1e-6 ? hostScale : 1);
+        }
+
+        const rawFrames = deriveEmbedFramesFromMask(gMask, 3); // capped for GLSL — see GLSL_EMBED_MAX_FRAMES
+        const frames = (hostTransform && !isIdentityTransform(hostTransform))
+          ? rawFrames.map(f => _transformFrameToHostParentSpaceGLSL(f, hostTransform))
+          : rawFrames;
+        const bandwidth = defaultFrameBandwidth(Math.max(maskFootprintRadius, 1e-4), frames.length);
+        const userScale = gMask.mode === 'curvatureFlood' ? Math.max(gParams.regionSize ?? 1.0, 0.05) : 1;
+        const rs = Math.max(maskFootprintRadius * userScale, 1e-4);
+
+        // Resolve REAL host/guest functions. Under useLocalTilingSpaceMask
+        // the host function MUST be the LOCAL-space base (matching
+        // tilingBaseSDF/foldedP) — never the host's self-folding/self-
+        // transforming evaluator. Same reasoning as the anchor-mode fix.
+        let realHostFn = _hsegStubSDF, realGuestFn = _hsegStubSDF;
+        if (useLocalTilingSpaceMask) {
+          const localHostFn = this._buildLocalTilingBaseSDF(hostNode, sharedTempEval);
+          if (localHostFn) realHostFn = localHostFn;
+        } else {
+          try {
+            const hostEvalResult = sharedTempEval.evaluate(edgeH.fromNode);
+            const fn = hostEvalResult?.sdf || hostEvalResult?.result;
+            if (typeof fn === 'function') realHostFn = fn;
+          } catch (e) { /* fall through — keep stub */ }
+        }
+        try {
+          const guestEvalResult = sharedTempEval.evaluate(edge.fromNode);
+          const fn = guestEvalResult?.sdf || guestEvalResult?.result;
+          if (typeof fn === 'function') realGuestFn = fn;
+        } catch (e) { /* fall through — keep stub */ }
+
+        const callContext = { originalPoint: { x: 0, y: 0, z: 0 }, cs: [], t: this._time };
+        const { node: guestNode, region: guestRegion } = buildMaskEmbedChildAndRegion(
+          realHostFn, realGuestFn, gMask, hostTransform, gParams, callContext,
+          { frames, bandwidth, rs, maskFootprintRadius },
+          { hostNodeId: hostNode?.id ?? null, regionId: cfg.regionId ?? 0 }
+        );
+        guestChildPairs.push({ node: guestNode, region: guestRegion });
+        const regionBounds = deriveRegionBounds(guestRegion.bounds());
+
+        return {
+          guestFnName, regionKind: 'maskGuestProjectionEquivalence',
+          operation: gParams.operation, depth: gParams.depth, edgeSoftness: gParams.edgeSoftness, seamSmoothness: gParams.seamSmoothness,
+          regionSizeValue: rs, glslFrames: frames, glslBandwidth: bandwidth, regionBounds,
+          maskWeight: { isFlood: gMask.mode === 'curvatureFlood', hostNode, mask: gMask, cacheKey: `${glslCacheKey}:mask` },
+        };
+      }
+
+      // anchor mode
+      const anchor = { x: cfg.anchorX ?? 0, y: cfg.anchorY ?? 0, z: cfg.anchorZ ?? 0 };
+      const rawRs = gParams.regionSize ?? 1.0;
+
+      // CORRECTED — see this file's _buildLocalTilingBaseSDF header: sample
+      // frames in the SAME local, already-folded space foldedP lives in,
+      // not world space against the host's self-transforming/self-folding
+      // evaluator. regionSize converts to local units (÷ scale) since it
+      // gates a POSITION-space distance; depth does not (it gates the
+      // VALUE-space dHost, already re-scaled by the value wrapper).
+      // GATED ON MODE, not just host type — useTilingHSEGForGLSL alone is
+      // a structural fact (host IS a tiling node), true regardless of
+      // this.glslEvaluationMode. Without the mode check, this branch
+      // silently fed LOCAL-space frames and a divided-by-scale regionSize
+      // into perGuest, which 'legacy' mode's own fallback codegen below
+      // ALSO reads (g0.glslFrames / g0.regionSizeValue) — but that
+      // fallback still calls the self-folding hostFn with the OLD
+      // double-fold prelude, a different space entirely. That silently
+      // changed what 'legacy' mode rendered for any tiling+anchor-guest
+      // scene, defeating the entire point of keeping legacy frozen as a
+      // rollback reference. Found by re-tracing this code, not by a
+      // failing test — no render comparison had exercised 'legacy' mode
+      // specifically after this fix landed.
+      const useLocalTilingSpaceAnchor = this.glslEvaluationMode === 'hseg' && useTilingHSEGForGLSL;
+      let frames, bandwidth, effectiveAnchor;
+      if (useLocalTilingSpaceAnchor) {
+        const localHostFn = this._buildLocalTilingBaseSDF(hostNode, sharedTempEval);
+        const anchorPre = applyInverseTransform3D(anchor, hostNode.transform); // tile-local, BEFORE the fold
+        const localAnchor = tilingFoldFnForGLSL(anchorPre);
+        const rawTilingScale = hostNode.transform?.scale ?? 1;
+        const safeTilingScale = Math.abs(rawTilingScale) > 1e-6 ? rawTilingScale : 1e-6;
+        const localRs = rawRs / safeTilingScale;
+        gParams.regionSize = localRs; // keep the baked regionSize uniform consistent with these LOCAL-space frames
+        const result = this._computeEmbedFrameField(
+          edgeH.fromNode, localAnchor, localRs, glslCacheKey, sharedTempEval, localHostFn
+        );
+        frames = result.frames; bandwidth = result.bandwidth;
+        effectiveAnchor = localAnchor;
+
+        // Certified seam diagnostic (see certifySeamClearance for the guarantee). The
+        // fold-defined host has no continuation across a cell seam, so a decoration
+        // whose support crosses a seam where the host surface exists is truncated.
+        // Warns unless the search CERTIFIES clearance. Results are memoized.
+        if (localHostFn) {
+          const mapperInfo = this._resolveMapperInfo(hostNode, 'mapper');
+          const lipschitz = Math.abs(safeTilingScale) * (mapperInfo ? (mapperInfo.lipschitz ?? Infinity) : 1);
+          const baseEdgeForKey = this.graph.getIncomingEdge(hostNode.id, 'sdf');
+          const cert = certifySeamClearance({
+            cacheKey: JSON.stringify({
+              n: node.id, i, hp: hostNode.params, ht: hostNode.transform,
+              bp: baseEdgeForKey ? this.graph.nodes.get(baseEdgeForKey.fromNode)?.params : null,
+              a: anchor, c: frames.map(f => f.c0), bw: bandwidth, d: gParams.depth, L: lipschitz,
+            }),
+            foldFn: tilingFoldFnForGLSL, hostValueFn: localHostFn,
+            anchorPre, localAnchor, frameCenters: frames.map(f => f.c0),
+            bandwidth, depth: gParams.depth ?? 0.3, lipschitz,
+          });
+          if (cert.status !== 'clear') {
+            warnOnce(
+              `seam:${node.id}:${i}:${cert.status}`,
+              `embedNode ${node.id} guest ${i}: could not certify that the decoration stays inside one tiling ` +
+              `cell (${cert.status}${cert.reason ? ': ' + cert.reason : ''}). Where it crosses a seam over the host ` +
+              `surface it is truncated. Move the anchor away from the cell edge or reduce regionSize.`
+            );
+          }
+        }
+      } else {
+        const result = this._computeEmbedFrameField(
+          edgeH.fromNode, anchor, rawRs, glslCacheKey, sharedTempEval
+        );
+        frames = result.frames; bandwidth = result.bandwidth;
+        effectiveAnchor = anchor;
+      }
+
+      // Same reasoning as the mask-mode branch above — resolve REAL CPU
+      // host/guest functions via the shared evaluator (near-zero extra
+      // cost: the host was almost certainly already evaluated by
+      // _computeEmbedFrameField just above).
+      let realHostFn = _hsegStubSDF, realGuestFn = _hsegStubSDF;
+      try {
+        const hostEvalResult = sharedTempEval.evaluate(edgeH.fromNode);
+        const fn = hostEvalResult?.sdf || hostEvalResult?.result;
+        if (typeof fn === 'function') realHostFn = fn;
+      } catch (e) { /* fall through — keep stub */ }
+      try {
+        const guestEvalResult = sharedTempEval.evaluate(edge.fromNode);
+        const fn = guestEvalResult?.sdf || guestEvalResult?.result;
+        if (typeof fn === 'function') realGuestFn = fn;
+      } catch (e) { /* fall through — keep stub */ }
+
+      const callContext = { originalPoint: { x: 0, y: 0, z: 0 }, cs: [], t: this._time };
+      const { node: guestNode, region: guestRegion } = buildAnchorEmbedChildAndRegion(
+        realHostFn, realGuestFn, effectiveAnchor, gParams, callContext,
+        { frames, bandwidth },
+        { hostNodeId: edgeH.fromNode }
+      );
+      guestChildPairs.push({ node: guestNode, region: guestRegion });
+      const regionBounds = deriveRegionBounds(guestRegion.bounds());
+
+      return {
+        guestFnName, regionKind: 'guestProjectionEquivalence',
+        operation: gParams.operation, depth: gParams.depth, edgeSoftness: gParams.edgeSoftness, seamSmoothness: gParams.seamSmoothness,
+        regionSizeValue: gParams.regionSize ?? 1.0, glslFrames: frames, glslBandwidth: bandwidth, regionBounds,
+        maskWeight: null,
+      };
+    }).filter(Boolean);
+
+    if (perGuest.length === 0) {
+      return `// embedNode ${node.id}  (all guests invalid/unpainted — passthrough)
+float ${fn}(vec3 p) {
+  return ${hostFn}(p);
+}`;
+    }
+
+    // ── Build + normalize the real HSEG tree for THIS generate() call ────
+    // This is the actual gap-closing step: analyzeDifferential/
+    // analyzeBounds/analyzeCSE now run against a tree that structurally
+    // matches what GLSL is about to emit (same guests, same regions, same
+    // 'embedding'/'embedCombine' tags, and — Task 3.4 — the SAME
+    // 'periodicFold' tag when the host is a tiling node), instead of only
+    // ever seeing the CPU tree NodeEvaluator.js builds independently.
+    let hsegRoot;
+    let hostFnNameForEmission = hostFn;    // default: non-tiling — unchanged
+    let tilingFoldGLSLForEmission = null;  // default: non-tiling — no fold prelude
+
+    if (useTilingHSEGForGLSL) {
+      // Task 3.4 fix, mirroring Task 3.3's identical CPU-side fix: wrap
+      // guestChildPairs as children of a periodicFold-tagged host node,
+      // built from the tiling node's OWN 'sdf' input — the UNFOLDED base
+      // shape — instead of folding externally and then calling the
+      // tiling node's ALREADY-self-folding generated function.
+      const foldedHostNode = buildPeriodicFoldHostNode(_hsegStubSDF, hostNode.params, guestChildPairs, 8, hostNode.transform);
+      const periodicRootEvaluator = buildPeriodicFoldRoot(foldedHostNode, _hsegStubSDF);
+      hsegRoot = periodicRootEvaluator._hsegTree;
+    } else {
+      hsegRoot = createGeometryNode({
+        geometry: _hsegStubSDF,
+        children: guestChildPairs,
+        semantic: { geometry: { kind: 'numericSDF', parameters: {} } },
+      });
+    }
+
+    let hsegIR = null;
+    try {
+      hsegIR = normalize(hsegRoot);
+      analyzeDifferential(hsegIR);
+      analyzeBounds(hsegIR);
+      analyzeCSE(hsegIR);
+
+      if (useTilingHSEGForGLSL) {
+        // Read the fold's own tagged parameters back OFF THE IR — the
+        // actual "renderer consumes IR" step for the fold itself.
+        // hsegIR.children[0] is the periodicFold-tagged foldedHostNode
+        // (root's single child, gated by the always-active universal
+        // region); its OWN children are the real guest siblings.
+        const foldIRParams = hsegIR?.children?.[0]?.node?.mapper?.parameters;
+        tilingFoldGLSLForEmission = tilingHostTransformPrefixGLSL + (foldIRParams
+          ? emitPeriodicFoldGLSL(foldIRParams, this._hsegGlslCtx)
+          : this._buildTilingFoldGLSL(hostNode));
+        hostFnNameForEmission = baseHostFnForTilingHSEG;
+      }
+    } catch (e) {
+      console.error(`GLSLEvaluator: HSEG compiler passes failed for embedNode ${node.id} — ${e.message}`);
+      if (useTilingHSEGForGLSL) {
+        tilingFoldGLSLForEmission = tilingHostTransformPrefixGLSL + this._buildTilingFoldGLSL(hostNode);
+        hostFnNameForEmission = baseHostFnForTilingHSEG;
+      }
+    }
+    this._lastEmbedHSEGIR = this._lastEmbedHSEGIR || new Map();
+    this._lastEmbedHSEGIR.set(node.id, hsegIR);
+
+    if (this.glslEvaluationMode === 'hseg') {      return tilingHostWrapperGLSL + emitEmbedGLSL({ nodeId: node.id, fnName: fn, hostFnName: hostFnNameForEmission, tilingFoldGLSL: tilingFoldGLSLForEmission, guests: perGuest }, this._hsegGlslCtx);      return emitEmbedGLSL({ nodeId: node.id, fnName: fn, hostFnName: hostFnNameForEmission, tilingFoldGLSL: tilingFoldGLSLForEmission, guests: perGuest }, this._hsegGlslCtx);
+    }
+
+    // ── LEGACY PATH (unchanged) — uses only perGuest[0], exactly the
+    // single-guest behavior this method always had. Multiple guests are
+    // an 'hseg'-mode-only capability for now — legacy keeps its
+    // pre-existing "renders whichever guest resolved first" limitation,
+    // documented earlier in this session, not silently fixed here.
+    const g0 = perGuest[0];
+    const embedMaskFnName = (g0.maskWeight && !g0.maskWeight.isFlood)
+      ? this._maskFieldGLSL(g0.maskWeight.hostNode, g0.maskWeight.mask, g0.maskWeight.cacheKey)
       : null;
 
-    const op = p.operation ?? 'emboss';
-    const depthVal = this._uniformFloat(node, 'embedDepth', p.depth ?? 0.35);
-    const edgeSoftnessVal = Math.min(Math.max(p.edgeSoftness ?? 0.25, 0), 0.9);
+    const op = g0.operation;
+    const depthVal = this._uniformFloat(node, 'embedDepth', g0.depth ?? 0.35);
+    const edgeSoftnessVal = Math.min(Math.max(g0.edgeSoftness ?? 0.25, 0), 0.9);
     const innerFracVal = this._uniformFloat(node, 'embedInnerFrac', 1 - edgeSoftnessVal);
-    const seamSm = this._uniformFloat(node, 'embedSeamSm', p.seamSmoothness ?? 0);
+    const seamSm = this._uniformFloat(node, 'embedSeamSm', g0.seamSmoothness ?? 0);
+    const rs = this._uniformFloat(node, 'embedRegionSize', g0.regionSizeValue);
+    const hStr = this._f(g0.glslBandwidth);
 
-    let maskFootprintRadius = 0;
-    if (useMaskFrames) {
-      let mcx = 0, mcy = 0, mcz = 0;
-      targetMask.samples.forEach(s => { mcx += s.x; mcy += s.y; mcz += s.z; });
-      const sN = targetMask.samples.length || 1;
-      mcx /= sN; mcy /= sN; mcz /= sN;
-      let maxDist = 0;
-      targetMask.samples.forEach(s => {
-        const dx = s.x - mcx, dy = s.y - mcy, dz = s.z - mcz;
-        const d = Math.sqrt(dx*dx + dy*dy + dz*dz);
-        if (d > maxDist) maxDist = d;
-      });
-      const domePad = computeMaskDomeRadius(targetMask.samples, targetMask.falloffRadius);
-      const hostScale = Math.abs(hostNode.transform?.scale ?? 1);
-      maskFootprintRadius = (maxDist + domePad) * (hostScale > 1e-6 ? hostScale : 1);
-    }
-
-    let frames, bandwidth;
-    if (useMaskFrames) {
-      // Kept in sync with MAX_EMBED_FRAMES above — requesting more frames
-      // here than the GLSL unroll below can hold would just have the
-      // extras silently discarded by the fixed-slot loop.
-      const rawFrames = deriveEmbedFramesFromMask(targetMask, 3);
-      const hostTransform = hostNode.transform;
-      frames = (hostTransform && !isIdentityTransform(hostTransform))
-        ? rawFrames.map(f => _transformFrameToHostParentSpaceGLSL(f, hostTransform))
-        : rawFrames;
-      bandwidth = defaultFrameBandwidth(Math.max(maskFootprintRadius, 1e-4), frames.length);
-    } else {
-      ({ frames, bandwidth } = this._computeEmbedFrameField(
-        edgeH.fromNode,
-        { x: p.anchorX ?? 0, y: p.anchorY ?? 0, z: p.anchorZ ?? 0 },
-        p.regionSize ?? 1.0,
-        node.id
-      ));
-    }
-    const hStr = this._f(bandwidth);
-
-    let rs;
-    if (useMaskFrames) {
-      const userScale = targetMask.mode === 'curvatureFlood'
-        ? Math.max(p.regionSize ?? 1.0, 0.05)
-        : 1;
-      rs = this._uniformFloat(node, 'embedRegionSize', Math.max(maskFootprintRadius * userScale, 1e-4));
-    } else {
-      rs = this._uniformFloat(node, 'embedRegionSize', p.regionSize ?? 1.0);
-    }
-
-    // Reduced from 6 → 3. Each unrolled frame slot below carries its own
-    // mat3 Hessian/sag-correction block, and this entire loop is called
-    // from inside the ray-march loop (192+ iterations) which is ITSELF
-    // called again from two 32-step shadow loops and a 6-step AO loop.
-    // ANGLE must statically unroll all of that nesting before D3DCompile
-    // even starts — measured compile times of 7-16 SECONDS per shader at
-    // 6 frames, uniformly across every host/guest combination tested
-    // (see the embed-diag sweep). Halving the unrolled frame count is a
-    // partial mitigation, not a fix — the ray-march-loop × mask-sample-
-    // loop nesting is the other major contributor and is untouched here.
-    const MAX_EMBED_FRAMES = 3;
-    const FAR_SENTINEL = { x: 1e6, y: 1e6, z: 1e6 };
-
+    const MAX_EMBED_FRAMES = GLSL_EMBED_MAX_FRAMES;
+    const frames = g0.glslFrames;
     const frameDecls = [];
     const blendTerms = [];
     for (let i = 0; i < MAX_EMBED_FRAMES; i++) {
-      const f = frames[i] || {
-        c0: FAR_SENTINEL, T:{x:1,y:0,z:0}, B:{x:0,y:0,z:1}, N:{x:0,y:1,z:0},
-        Sxx: 0, Sxy: 0, Syy: 0,
-      };
+      const f = frames[i] || { c0: { x: 1e6, y: 1e6, z: 1e6 }, T:{x:1,y:0,z:0}, B:{x:0,y:0,z:1}, N:{x:0,y:1,z:0}, Sxx: 0, Sxy: 0, Syy: 0 };
       frameDecls.push(`
   vec3 fc${i}  = ${this._f3(f.c0)};
   vec3 fT${i}  = ${this._f3(f.T)};
@@ -870,7 +1439,6 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
   float fSxx${i} = ${this._f(f.Sxx)};
   float fSxy${i} = ${this._f(f.Sxy)};
   float fSyy${i} = ${this._f(f.Syy)};`);
-
       blendTerms.push(`
   { vec3 dd = foldedP - fc${i};
     float dist = length(dd);
@@ -903,6 +1471,15 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
       ? `(-rUnion(-dHost, dGuest, ${seamSm}))`
       : `rUnion(dHost, dGuest, ${seamSm})`;
 
+    let aabbGuardGLSL = '';
+    if (g0.regionBounds && g0.regionBounds.state === 'finite' && g0.regionBounds.box) {
+      const b = g0.regionBounds.box;
+      aabbGuardGLSL = `
+  if (foldedP.x < ${this._f(b.minX)} || foldedP.x > ${this._f(b.maxX)} ||
+      foldedP.y < ${this._f(b.minY)} || foldedP.y > ${this._f(b.maxY)} ||
+      foldedP.z < ${this._f(b.minZ)} || foldedP.z > ${this._f(b.maxZ)}) return dHost;`;
+    }
+
     return `// embedNode ${node.id}  (${op}, multi-frame: ${frames.length})${hostIsTiling ? '  [per-cell, tiling host]' : ''}
 float ${fn}(vec3 p) {
   vec3 foldedP = p;
@@ -911,6 +1488,7 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
   float absDHost = abs(dHost);
 
   if (absDHost >= ${depthVal}) return dHost;
+${aabbGuardGLSL}
 
 ${frameDecls.join('\n')}
 
@@ -975,7 +1553,7 @@ ${blendTerms.join('\n')}
   float tangentialR = sqrt(tangentialR2);
   if (tangentialR >= ${rs}) return dHost;
 
-  float dGuest = ${guestFn}(vec3(lx, ly, lzCorrected));
+  float dGuest = ${g0.guestFnName}(vec3(lx, ly, lzCorrected));
   float embedded = ${blendCall};
 
   float innerR = ${rs} * ${innerFracVal};
@@ -1442,11 +2020,20 @@ float ${fn}(vec3 p) {
     });
   }
 
-  _computeEmbedFrameField(hostNodeId, anchor, regionSize, cacheKey) {
+  /**
+   * @param {Function|null} [hostFnOverride] — when supplied, used in
+   *   place of resolving hostNodeId's own evaluator via sharedEvaluator.
+   *   This is what lets a tiling-host caller supply a LOCAL-space base
+   *   function (see _buildLocalTilingBaseSDF) instead of the host's
+   *   self-transforming/self-folding evaluator — otherwise frames would
+   *   be sampled in a different coordinate space than the query point
+   *   they're later compared against. See this file's own fix comments
+   *   at the anchor-mode call site in _generateEmbedNode.
+   */
+  _computeEmbedFrameField(hostNodeId, anchor, regionSize, cacheKey, sharedEvaluator = null, hostFnOverride = null) {
     const hostNode = this.graph.nodes.get(hostNodeId);
     const regionId = this._getOrCreateEmbedRegion(hostNodeId, cacheKey);
     const region = this._regionRegistry.getRegion(regionId);
-
     // DEFINITION — "what region is this?" — anchor/regionSize define the
     // region itself, independent of the host's current geometry.
     // setDefinition is idempotent (see RegionRegistry.js) — calling it
@@ -1475,19 +2062,41 @@ float ${fn}(vec3 p) {
         Sxx: 0, Sxy: 0, Syy: 0,
       }];
       try {
-        const tempEval = new NodeEvaluator(this.graph);
-        const hostResult = tempEval.evaluate(hostNodeId);
-        const hostFn = hostResult?.sdf || hostResult?.result;
+        // Reuse the CALLER's evaluator when supplied (see
+        // _generateEmbedNode, which now hoists ONE NodeEvaluator per
+        // embed-node codegen call, shared with the bounds-derivation step
+        // below) — falls back to constructing a throwaway one only if
+        // this function is ever called standalone (e.g. from a test),
+        // preserving the previous behavior for any caller that doesn't
+        // supply one.
+        let hostFn = hostFnOverride;
+        if (!hostFn) {
+          const tempEval = sharedEvaluator ?? new NodeEvaluator(this.graph);
+          const hostResult = tempEval.evaluate(hostNodeId);
+          hostFn = hostResult?.sdf || hostResult?.result;
+        }
         if (typeof hostFn !== 'function') {
           return { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
         }
-        // No maxFrames cap here — buildAdaptiveFrameField enforces its own
-        // default cap internally. Do NOT re-truncate here; that would be a
-        // second, independent capping rule risking drift from the CPU path
-        // (see frameField.js's module header).
+        // GLSL-side cap: MUST match _generateEmbedNode's unroll width
+        // (MAX_EMBED_FRAMES, sourced from this same GLSL_EMBED_MAX_FRAMES
+        // constant) exactly. Previously this call passed no cap and so
+        // received buildAdaptiveFrameField's own default (up to 6 frames)
+        // while the shader only ever unrolled 3 of them — bandwidth below
+        // is computed from frames.length, so the uncapped 6-frame result
+        // produced a tighter Wendland kernel than the 3 frames actually
+        // present in the shader, leaving gaps outside their support
+        // radius (rendered as no embedding effect, not merely a coarser
+        // one). This is a DELIBERATE divergence from the CPU path (see
+        // frameField.js's module-header parity guarantee, which covers
+        // identical buildAdaptiveFrameField ARGUMENTS, not identical
+        // results across every consumer) — the same divergence already
+        // exists, and is already correct, for the mask-derived frame path
+        // just above (deriveEmbedFramesFromMask(mask, 6) on CPU vs
+        // (mask, 3) here on GLSL).
         let frames;
         try {
-          frames = buildAdaptiveFrameField(hostFn, anchor, regionSize);
+          frames = buildAdaptiveFrameField(hostFn, anchor, regionSize, { maxFrames: GLSL_EMBED_MAX_FRAMES });
         } catch (e) {
           frames = fallbackFrames;
         }
@@ -1496,6 +2105,52 @@ float ${fn}(vec3 p) {
         return { frames: fallbackFrames, bandwidth: defaultFrameBandwidth(regionSize, 1) };
       }
     });
+  }
+
+    /**
+   * Build a CPU-callable function for a tiling node's BASE shape (its own
+   * 'sdf' input), with the same VALUE-only corrections NodeEvaluator's
+   * tilingBaseSDF applies — isoOffset subtraction, the tiling node's own
+   * mapper, its own scale — but NOT its transform or fold (those are
+   * handled on the POINT side, by the caller, before this is invoked).
+   * Used ONLY to sample real surface geometry for frame-field
+   * construction in the SAME local, already-folded space the generated
+   * GLSL's foldedP operates in. See this method's call site for the
+   * "street address vs GPS coordinates" bug this fixes.
+   *
+   * @returns {Function|null} (pt, cs, t) => number, or null if nothing is
+   *   wired to the tiling node's own 'sdf' input.
+   */
+  _buildLocalTilingBaseSDF(hostNode, evaluatorInstance) {
+    const baseEdge = this.graph.getIncomingEdge(hostNode.id, 'sdf');
+    if (!baseEdge) return null;
+    let rawBaseFn;
+    try {
+      const baseResult = evaluatorInstance.evaluate(baseEdge.fromNode);
+      rawBaseFn = baseResult?.sdf || baseResult?.result;
+    } catch (e) { return null; }
+    if (typeof rawBaseFn !== 'function') return null;
+
+    const baseNodeT = this.graph.nodes.get(baseEdge.fromNode);
+    const isCurveBase = !!baseNodeT && ['lineSegment', 'triangle', 'arc'].includes(baseNodeT.type);
+    const iso = hostNode.params.isoOffset ?? (isCurveBase ? 0.15 : 0);
+
+    const mapperEdge = this.graph.getIncomingEdge(hostNode.id, 'mapper');
+    let tilingMapperFn = null;
+    if (mapperEdge) {
+      try { tilingMapperFn = evaluatorInstance.evaluate(mapperEdge.fromNode)?.mapper || null; }
+      catch (e) { tilingMapperFn = null; }
+    }
+
+    const rawScale = hostNode.transform?.scale ?? 1;
+    const safeScale = Math.abs(rawScale) > 1e-6 ? rawScale : 1e-6;
+
+    return (pt, cs = [], t = 0) => {
+      let d = rawBaseFn(pt, cs, t);
+      if (iso !== 0) d -= iso;
+      if (tilingMapperFn) d = tilingMapperFn(d, t, 0);
+      return d * safeScale;
+    };
   }
 
   /**

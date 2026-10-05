@@ -5,6 +5,51 @@ import { createIdentityTransform } from '../utils/transform3D.js';
 import { createEmptyMask } from '../utils/surfaceMask.js';
 
 /**
+ * Whole-graph cycle validation via a static 3-color (unvisited/visiting/
+ * visited) DFS — the correct shape for validating an ENTIRE edge set built
+ * at once (as opposed to NodeGraph._wouldCreateCycle's incremental
+ * reachability check, which is right for one proposed edge against an
+ * already-acyclic graph, but the wrong tool for bulk validation). Used by
+ * both deserialize() and deserialise() below, since addEdge's own
+ * cycle check is bypassed entirely by both load paths — they build
+ * `edges` directly from saved data.
+ *
+ * Throws with the specific node id and path where the cycle was found,
+ * rather than letting a corrupted/hand-edited save silently load and
+ * stack-overflow the first time NodeEvaluator tries to render it.
+ *
+ * Assumes graph depth stays within JS's default recursion limit — true
+ * for any graph realistically authored through the node canvas UI; not
+ * hardened against a save file engineered specifically to be a very deep
+ * (but acyclic) linear chain.
+ */
+function _assertAcyclic(nodesMap, edgesIterable) {
+  const state = new Map(); // nodeId -> 'visiting' | 'visited'
+  const adjacency = new Map(); // nodeId -> [toNode, ...]
+  edgesIterable.forEach(e => {
+    if (!adjacency.has(e.fromNode)) adjacency.set(e.fromNode, []);
+    adjacency.get(e.fromNode).push(e.toNode);
+  });
+
+  const visit = (nodeId, path) => {
+    const s = state.get(nodeId);
+    if (s === 'visited') return;
+    if (s === 'visiting') {
+      throw new Error(
+        `NodeGraph: cycle detected at node ${nodeId} (path: ${[...path, nodeId].join(' -> ')}). ` +
+        `This graph cannot be loaded safely — likely a corrupted or hand-edited save file whose edge ` +
+        `set bypassed addEdge's cycle check, since that check only runs for interactively-added edges.`
+      );
+    }
+    state.set(nodeId, 'visiting');
+    (adjacency.get(nodeId) || []).forEach(next => visit(next, [...path, nodeId]));
+    state.set(nodeId, 'visited');
+  };
+
+  nodesMap.forEach((_, id) => visit(id, []));
+}
+
+/**
  * NodeGraph is the ground-truth data model for the entire scene.
  *
  * It stores:
@@ -347,6 +392,9 @@ export class NodeGraph {
       graph.nodes.set(n.id, n);
     });
     data.edges.forEach(e => graph.edges.set(e.id, e));
+    // Validate BEFORE _rebuildLookups() — see _assertAcyclic's header for
+    // why addEdge's own cycle check never sees this edge set at all.
+    _assertAcyclic(graph.nodes, graph.edges);
     graph._rebuildLookups();
     return graph;
   }
@@ -455,6 +503,23 @@ export class NodeGraph {
 
     // Advance the global ID counter past all restored IDs to prevent collisions
     advanceIdCounter(maxId);
+
+    // Validate BEFORE _rebuildLookups()/_notify — see _assertAcyclic's
+    // header for why addEdge's own cycle check never sees this edge set.
+    // Matches this method's existing graceful-failure convention (the
+    // bad-format branch above): log and return false rather than throw,
+    // but ALSO clear the just-populated nodes/edges first — leaving a
+    // known-cyclic graph loaded while merely reporting failure would be
+    // worse than the bad-format case, since callers checking the return
+    // value late (or not at all) would otherwise inherit a broken graph.
+    try {
+      _assertAcyclic(this.nodes, this.edges);
+    } catch (e) {
+      console.error(`NodeGraph.deserialize: ${e.message}`);
+      this.nodes.clear();
+      this.edges.clear();
+      return false;
+    }
 
     this._rebuildLookups();
     this._notify('deserialized');

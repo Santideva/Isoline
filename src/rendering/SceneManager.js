@@ -21,9 +21,11 @@ import { marchingCubes }    from "../utils/marchingCubes.js";
 import { trianglesToSTL, downloadSTL } from "../utils/stlExport.js";
 import { computeWorldBounds2D, computeWorldBounds3D, applyForwardTransform3D, applyInverseTransform3D } from "../utils/transform3D.js";
 import { raymarchToSurface, fibonacciSphereSamples, epsilonForScale, computeLocalFrame, snapToNearestSurface, computeNormal3D, computePrincipalCurvatures3D, computeShapeOperator2x2 } from "../utils/differentialGeometry.js";
+import { computeFrameVariation } from "../utils/differentialFrame.js";
 import { OrbitGenerators, sphericalToDir } from "./orbitGenerators.js";
 import { buildSurfaceGraph, dijkstraGeodesic, curvatureFlood, bakeGeodesicSamples, bakeCurvatureFloodSamples } from "../utils/surfaceGraph.js";
 import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, createEmptyMask, maskHasContent, computeMaskDomeRadius, computeAdaptiveMaskCap, computeTotalArcLength, arcLengthOfPoints } from "../utils/surfaceMask.js";
+import { analyzeMeshTopology } from "../utils/topology.js";
 
 export class SceneManager {
   constructor(mountElement) {
@@ -68,6 +70,10 @@ export class SceneManager {
     // to show, never a bare "hide whatever's currently showing".
     this._embedRegionNodeIds = new Set(); // embedNode ids currently showing their anchor+region ring
     this._paintPreviewNodeIds = new Set(); // node ids currently showing their painted-region dot overlay
+    // Differential-frame debug overlay (Tier 1.1 substrate) — node ids
+    // currently showing the frame-variation heatmap built from
+    // computeFrameVariation. See showFrameFieldDebug below.
+    this._frameFieldDebugNodeIds = new Set();
     this._resizeGizmoOverlay();
 
     // Attach OrbitControls to the CONTAINER, not to renderer.domElement.
@@ -894,6 +900,10 @@ export class SceneManager {
     this._paintPreviewNodeIds.forEach(nodeId => {
       this._drawPaintPreviewOverlay(nodeId, ctx, project);
     });
+
+    this._frameFieldDebugNodeIds.forEach(nodeId => {
+      this._drawFrameFieldOverlay(nodeId, ctx, project);
+    });
   }
 
   /**
@@ -994,6 +1004,39 @@ export class SceneManager {
   /** True if this embedNode currently has its region ring shown. */
   isEmbedRegionVisible(nodeId) {
     return this._embedRegionNodeIds.has(nodeId);
+  }
+
+  /**
+   * Show/hide the differential-frame debug overlay for a node — samples
+   * computeFrameVariation (src/utils/differentialFrame.js) at a spread of
+   * points across the node's own surface and draws a small heatmap dot at
+   * each: near-zero (blue) where the local tangent frame barely changes as
+   * you move across the surface there, ramping through green to red where
+   * it changes quickly (tight curves, seams). This is the visual check for
+   * whether transportFrame/computeFrameVariation are correct — a flat
+   * plane should read as uniformly blue, a sphere as uniformly one
+   * mid-tone, a cylinder as varying around its curved direction but not
+   * along its straight axis.
+   *
+   * Developer/debug substrate (Tier 1.1) — not yet wired to a card button.
+   * Toggle from the console: sceneManager.showFrameFieldDebug(nodeId).
+   * Multiple nodes can have this shown at once, same convention as
+   * showEmbedRegion/showPaintPreview above.
+   */
+  showFrameFieldDebug(nodeId) {
+    this._frameFieldDebugNodeIds.add(nodeId);
+    this._drawGizmoOverlay();
+  }
+
+  hideFrameFieldDebug(nodeId) {
+    this._frameFieldDebugNodeIds.delete(nodeId);
+    this._frameFieldCache?.delete(nodeId);
+    this._drawGizmoOverlay();
+  }
+
+  /** True if this node currently has the frame-field debug overlay shown. */
+  isFrameFieldDebugVisible(nodeId) {
+    return this._frameFieldDebugNodeIds.has(nodeId);
   }
 
   /**
@@ -1185,6 +1228,102 @@ export class SceneManager {
         ctx.stroke();
       });
     }
+  }
+
+  /**
+   * Sample the node's own (isolated) surface at a spread of points and
+   * compute computeFrameVariation at each — the raw data behind
+   * _drawFrameFieldOverlay below. Mirrors computeCurvatureInterestMap's
+   * existing sampling pattern (Fibonacci-sphere directions, ray-marched
+   * inward to the true surface) exactly, so this is a proven approach in
+   * this codebase, not a new sampling strategy.
+   */
+  _computeFrameFieldSamples(nodeId, sampleCount = 24) {
+    const fn = this._isolatedSDF(nodeId);
+    if (!fn) return [];
+
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    const radius = this.estimateNodeRadius(nodeId);
+    const center = {
+      x: node?.transform?.posX ?? 0,
+      y: node?.transform?.posY ?? 0,
+      z: node?.transform?.posZ ?? 0,
+    };
+    const eps = epsilonForScale(radius);
+    const directions = fibonacciSphereSamples(sampleCount);
+
+    const samples = [];
+    let maxMagnitude = 0;
+
+    directions.forEach(dir => {
+      const origin = {
+        x: center.x - dir.x * radius * 1.8,
+        y: center.y - dir.y * radius * 1.8,
+        z: center.z - dir.z * radius * 1.8,
+      };
+      const hit = raymarchToSurface(fn, origin, dir, radius * 4, eps);
+      if (!hit) return;
+
+      const frame = computeLocalFrame(fn, hit, eps);
+      if (!frame) return;
+
+      const variation = computeFrameVariation(fn, hit, frame, eps);
+      if (!variation) return;
+
+      // Combined "how fast is the frame turning here", both tangent
+      // directions together — the single number the heatmap color maps.
+      const combinedMagnitude = Math.sqrt(
+        variation.alongTangent.magnitude   * variation.alongTangent.magnitude +
+        variation.alongBitangent.magnitude * variation.alongBitangent.magnitude
+      );
+      if (combinedMagnitude > maxMagnitude) maxMagnitude = combinedMagnitude;
+
+      samples.push({ frame, combinedMagnitude });
+    });
+
+    // Normalize against THIS node's own max so the heatmap always uses the
+    // full blue→red range regardless of the shape's absolute scale —
+    // same normalization pattern computeCurvatureInterestMap already uses.
+    const norm = maxMagnitude > 1e-9 ? maxMagnitude : 1;
+    samples.forEach(s => { s.normalizedMagnitude = s.combinedMagnitude / norm; });
+    return samples;
+  }
+
+  /**
+   * Draw the frame-variation heatmap dots for one node. Recomputed only
+   * when the node's own params/transform actually change (fingerprint
+   * cache, same pattern as _drawEmbedRegionOverlay) — this involves real
+   * SDF sampling work and should not re-run on every animation frame just
+   * because the overlay happens to be visible.
+   */
+  _drawFrameFieldOverlay(nodeId, ctx, project) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    if (!node) return;
+
+    if (!this._frameFieldCache) this._frameFieldCache = new Map();
+    const fingerprint = JSON.stringify({ params: node.params, transform: node.transform });
+    let cached = this._frameFieldCache.get(nodeId);
+    if (!cached || cached.fingerprint !== fingerprint) {
+      cached = { fingerprint, samples: this._computeFrameFieldSamples(nodeId, 24) };
+      this._frameFieldCache.set(nodeId, cached);
+    }
+
+    const t = node.transform;
+    cached.samples.forEach(({ frame, normalizedMagnitude }) => {
+      const worldPoint = applyForwardTransform3D(frame.point, t);
+      const screen = project(worldPoint);
+      if (!screen) return;
+
+      // Blue (low variation) → green (mid) → red (high variation).
+      const m = Math.max(0, Math.min(1, normalizedMagnitude));
+      const r = Math.round(255 * m);
+      const b = Math.round(255 * (1 - m));
+      const g = Math.round(255 * (1 - Math.abs(m - 0.5) * 2));
+      ctx.fillStyle = `rgba(${r},${g},${b},0.85)`;
+      ctx.beginPath();
+      ctx.arc(screen.x, screen.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
   }
 
   showSnapHighlight(worldPos) {
@@ -3508,7 +3647,9 @@ _adaptRenderScale2D(scaleCap = 1.0) {
    * @param {number} resolution   Cells per axis (default 64)
    * @param {Function} onProgress Optional callback(fraction 0-1) for progress
    */
-  async _exportSTL(resolution = 64, onProgress = null) {
+  async _exportSTL(resolution = 64, onProgress = null, options = {}) {
+    const { force = false, topologyTolerance = null } = options;
+
     // ── Step 1: get root SDF ──────────────────────────────────────────────
     this.evaluator.invalidate();
     let sdfFn = null;
@@ -3551,6 +3692,51 @@ _adaptRenderScale2D(scaleCap = 1.0) {
       return { ok: false, error: 'No surface found within the scan bounds. Try widening the scan bounds in Render Settings.' };
     }
 
+    // ── Step 3.5: topology sanity check ────────────────────────────────────
+    // A non-watertight or non-manifold mesh will fail slicing (Cura,
+    // PrusaSlicer, etc.) or slice into garbage — 3D printing genuinely
+    // requires a closed, manifold mesh. This ALWAYS runs; whether it BLOCKS
+    // the export is controlled by `force`.
+    //
+    // Weld tolerance is derived from the marching-cubes GRID SPACING at
+    // this resolution/bounds, not topology.js's own generic 1e-5 default —
+    // two triangles' shared-edge vertices from adjacent cells can only ever
+    // differ by floating-point operation-order noise (see topology.js's own
+    // header note on this), which is many orders of magnitude smaller than
+    // the grid cell size regardless of scene scale. A fixed absolute
+    // tolerance would be wrong for a scene scanned at a very different
+    // absolute scale than 1e-5 happens to suit.
+    const gridSpacing = Math.max(
+      (bounds[3]-bounds[0]) / resolution,
+      (bounds[4]-bounds[1]) / resolution,
+      (bounds[5]-bounds[2]) / resolution,
+    );
+    const weldTolerance = topologyTolerance ?? Math.max(gridSpacing * 1e-4, 1e-9);
+
+    let topology = null;
+    try {
+      topology = analyzeMeshTopology(triangles, { tolerance: weldTolerance });
+    } catch (e) {
+      // A topology-analysis failure should never itself block export — it's
+      // a diagnostic, not a correctness dependency of the STL file itself.
+      console.warn('STL export: topology analysis failed, proceeding without it:', e.message);
+    }
+
+    if (topology && !topology.watertight && !force) {
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        topology,
+        error:
+          `Mesh is not watertight — ${topology.boundaryEdgeCount} open boundary edge(s)` +
+          (topology.nonManifoldEdgeCount > 0 ? `, ${topology.nonManifoldEdgeCount} non-manifold edge(s)` : '') +
+          (topology.nonManifoldVertexCount > 0 ? `, ${topology.nonManifoldVertexCount} non-manifold vertex/vertices` : '') +
+          `. Most slicers (Cura, PrusaSlicer, Bambu Studio) require a closed, manifold mesh and will ` +
+          `either reject this file or silently produce a broken print. Widen the scan bounds if the ` +
+          `shape pokes outside them, or re-export with force to proceed anyway.`,
+      };
+    }
+
     // ── Step 4: encode as binary STL ─────────────────────────────────────
     let buffer;
     try {
@@ -3569,10 +3755,11 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     const triCount = triangles.length;
     console.info(
       `STL export complete: ${triCount.toLocaleString()} triangles, ` +
-      `${sizeKB.toLocaleString()} KB → ${filename}`
+      `${sizeKB.toLocaleString()} KB → ${filename}` +
+      (topology ? ` — watertight: ${topology.watertight}, manifold: ${topology.manifold}, genus: ${topology.genus ?? 'n/a'}` : '')
     );
 
-    return { ok: true, triangles: triCount, sizeKB, filename };
+    return { ok: true, triangles: triCount, sizeKB, filename, topology };
   }
 
   _ensureOutputNode() {

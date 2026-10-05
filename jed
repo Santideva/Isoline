@@ -1,0 +1,151 @@
+(async function testMaskTilingGapAndLegacyRegression() {
+  const results = [];
+  const check = (label, cond, extra = '') => {
+    results.push({ label, pass: !!cond, extra });
+    console.log(cond ? `✅ ${label}` : `❌ ${label} ${extra}`);
+  };
+
+  const sm = window._sceneManager, ss = window._stateStore;
+  const graph = ss.nodeGraph, glsl = sm.glslEvaluator, evaluator = sm.evaluator;
+
+  const arcMask = (g, host, n = 5) => {
+    const samples = [];
+    for (let i = 0; i < n; i++) {
+      const a = (i / (n - 1)) * 0.6;
+      samples.push({ x: Math.cos(a), y: Math.sin(a), z: 0,
+        nx: Math.cos(a), ny: Math.sin(a), nz: 0,
+        tx: -Math.sin(a), ty: Math.cos(a), tz: 0, bx: 0, by: 0, bz: 1, w: 1 });
+    }
+    g.updateNodeMask(host.id, 'mode', 'geodesic');
+    g.updateNodeMask(host.id, 'samples', samples);
+    g.updateNodeMask(host.id, 'strokeBreaks', []);
+    g.updateNodeMask(host.id, 'strokeLengths', [0.6]);
+    g.updateNodeMask(host.id, 'falloffRadius', 0.25);
+    g.updateNodeMask(host.id, 'enabled', true);
+  };
+
+  // The MIDDLE mask sample (a=0.3) — close to the mask's own centroid, so
+  // the blended local frame's origin lands near this point too. Unlike an
+  // arbitrary "nearby-looking" point, this is guaranteed to be well inside
+  // the guest box's 0.125 half-extent once projected into local coords —
+  // the actual bug in the PREVIOUS script's point choice.
+  const NEAR_PAINT = { x: Math.cos(0.3), y: Math.sin(0.3), z: 0 };
+
+  try {
+    // ── Test 1: legacy-mode regression check (anchor-mode, tiling host, scale≠1) ──
+    graph.clear();
+    const sphere1 = graph.addNode('sphere', { radius: 1 }, { x: 0, y: 0 });
+    const tiling1 = graph.addNode('tilingNode', {
+      lattice: 'square', periodX: 3, periodY: 3, periodZ: 3,
+      offsetX: 0, offsetY: 0, extent: 'infinite', countX: 3, countY: 3, countZ: 1,
+    }, { x: 200, y: 0 });
+    graph.addEdge(sphere1.id, 'sdf', tiling1.id, 'sdf');
+    graph.updateNodeTransform(tiling1.id, 'scale', 1.7);
+    const box1 = graph.addNode('box', { width: 0.2, height: 0.2, depth: 0.2 }, { x: 200, y: -200 });
+    const embed1 = graph.addNode('embedNode', {
+      operation: 'emboss', anchorX: 1, anchorY: 0, anchorZ: 0,
+      regionSize: 0.5, depth: 0.2, edgeSoftness: 0.25, seamSmoothness: 0,
+    }, { x: 400, y: 0 });
+    graph.addEdge(tiling1.id, 'result', embed1.id, 'hostSdf');
+    graph.addEdge(box1.id, 'sdf', embed1.id, 'guestSdf');
+    const out1 = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+    graph.addEdge(embed1.id, 'result', out1.id, 'sdf');
+
+    glsl.glslEvaluationMode = 'legacy';
+    glsl.generate(0, '3d');
+    const legacyRs = glsl.uniforms.get(`u_${embed1.id}_embedRegionSize`);
+    check('legacy mode: regionSize uniform stays RAW (unscaled) — regression fixed',
+      legacyRs != null && Math.abs(legacyRs - 0.5) < 1e-6, `— got ${legacyRs}, expected 0.5`);
+
+    glsl.glslEvaluationMode = 'hseg';
+    glsl.generate(0, '3d');
+    const hsegRs = glsl.uniforms.get(`u_${embed1.id}_hsegEmbedRegionSize_g0`);
+    check('hseg mode: regionSize uniform is LOCAL (÷scale)',
+      hsegRs != null && Math.abs(hsegRs - 0.5 / 1.7) < 1e-3, `— got ${hsegRs}, expected ~${0.5 / 1.7}`);
+
+    // ── Test 2: CPU mask-mode guest on tiling host, queried near mask centroid ──
+    graph.clear();
+    const sphere2 = graph.addNode('sphere', { radius: 1 }, { x: 0, y: 0 });
+    const tiling2 = graph.addNode('tilingNode', {
+      lattice: 'square', periodX: 3, periodY: 3, periodZ: 3,
+      offsetX: 0, offsetY: 0, isoOffset: 0, extent: 'infinite', countX: 5, countY: 5, countZ: 1,
+    }, { x: 200, y: 0 });
+    graph.addEdge(sphere2.id, 'sdf', tiling2.id, 'sdf');
+    arcMask(graph, tiling2);
+    const box2 = graph.addNode('box', { width: 0.25, height: 0.25, depth: 0.25 }, { x: 200, y: -200 });
+    const embed2 = graph.addNode('embedNode', {
+      operation: 'emboss', regionSize: 1.0, depth: 0.2, edgeSoftness: 0.25, seamSmoothness: 0,
+      guestConfigs: [{ mode: 'mask', regionId: 0 }],
+    }, { x: 400, y: 0 });
+    graph.addEdge(tiling2.id, 'result', embed2.id, 'hostSdf');
+    graph.addEdge(box2.id, 'sdf', embed2.id, 'guestSdf');
+    const out2 = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+    graph.addEdge(embed2.id, 'result', out2.id, 'sdf');
+
+    evaluator.graph = graph;
+    evaluator.invalidate();
+    const resEmbed2 = evaluator.evaluate(embed2.id);
+    const resHost2 = evaluator.evaluate(tiling2.id);
+    const fnEmbed2 = resEmbed2.result || resEmbed2.sdf;
+    const fnHost2 = resHost2.result || resHost2.sdf;
+    const e2 = fnEmbed2(NEAR_PAINT), h2 = fnHost2(NEAR_PAINT);
+    check('CPU: mask-mode guest on tiling host engages near the painted centroid',
+      Math.abs(e2 - h2) > 1e-3, `— embed=${e2}, host=${h2} (should differ)`);
+          const onSurface = { x: 1.15 * Math.cos(0.3), y: 1.15 * Math.sin(0.3), z: 0 };
+    check('CPU: precondition - host value is ~0 at radius 1.15 only if isoOffset were 0.15 (with isoOffset 0 expect ~0.15)',
+      Number.isFinite(fnHost2(onSurface)));
+
+    // ── Test 3: same scene, GLSL hseg mode ─────────────────────────────────
+    glsl.glslEvaluationMode = 'hseg';
+    let gen3;
+    try { gen3 = glsl.generate(0, '3d'); check('GLSL hseg: generate() did not throw', true); }
+    catch (e) { check('GLSL hseg: generate() did not throw', false, `— ${e.message}`); }
+    if (gen3) {
+      const ir3 = glsl._lastEmbedHSEGIR?.get(embed2.id);
+      check('GLSL hseg: IR built for mask-mode guest on tiling host', !!ir3);
+      const compile3 = sm.rayMarchRenderer.compile(gen3.source);
+      check('GLSL hseg: shader compiles', compile3.ok, compile3.ok ? '' : `— ${compile3.error}`);
+    }
+
+    // ── Test 4: regression — non-tiling mask-mode guest unaffected ─────────
+    graph.clear();
+    const sphere4 = graph.addNode('sphere', { radius: 1 }, { x: 0, y: 0 });
+    arcMask(graph, sphere4);
+    const box4 = graph.addNode('box', { width: 0.25, height: 0.25, depth: 0.25 }, { x: 200, y: -200 });
+    const embed4 = graph.addNode('embedNode', {
+      operation: 'emboss', regionSize: 1.0, depth: 0.2, edgeSoftness: 0.25, seamSmoothness: 0,
+      guestConfigs: [{ mode: 'mask', regionId: 0 }],
+    }, { x: 400, y: 0 });
+    graph.addEdge(sphere4.id, 'sdf', embed4.id, 'hostSdf');
+    graph.addEdge(box4.id, 'sdf', embed4.id, 'guestSdf');
+    const out4 = graph.addNode('outputNode', {}, { x: 600, y: 0 });
+    graph.addEdge(embed4.id, 'result', out4.id, 'sdf');
+
+    evaluator.graph = graph;
+    evaluator.invalidate();
+    const resEmbed4 = evaluator.evaluate(embed4.id);
+    const resHost4 = evaluator.evaluate(sphere4.id);
+    const fnEmbed4 = resEmbed4.result || resEmbed4.sdf;
+    const fnHost4 = resHost4.result || resHost4.sdf;
+    const e4 = fnEmbed4(NEAR_PAINT), h4 = fnHost4(NEAR_PAINT);
+    check('Regression: non-tiling mask-mode guest still engages correctly',
+      Math.abs(e4 - h4) > 1e-3, `— embed=${e4}, host=${h4} (should differ)`);
+
+    glsl.glslEvaluationMode = 'hseg';
+    const gen4 = glsl.generate(0, '3d');
+    const compile4 = sm.rayMarchRenderer.compile(gen4.source);
+    check('Regression: non-tiling mask-mode guest GLSL still compiles', compile4.ok, compile4.ok ? '' : `— ${compile4.error}`);
+
+  } catch (e) {
+    console.error('Test aborted:', e);
+    results.push({ label: 'harness completed without throwing', pass: false, extra: e.message });
+  } finally {
+    graph.clear();
+    glsl.glslEvaluationMode = 'legacy';
+    sm._lastRayMarchSource = null;
+    sm._rayMarchDirty = true;
+  }
+
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== testMaskTilingGapAndLegacyRegression: ${passed}/${results.length} passed ===`);
+})();

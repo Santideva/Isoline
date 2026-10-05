@@ -26,8 +26,12 @@ import {
 } from '../utils/affine.js';
 import { buildAdaptiveFrameField, evaluateBlendedFrame, defaultFrameBandwidth } from '../utils/frameField.js';
 import { RegionRegistry } from './RegionRegistry.js';
-import { applyInverseTransform3D, applyForwardTransform3D, isIdentityTransform } from '../utils/transform3D.js';
-import { evaluateMaskAt, evaluateMaskDistance, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius } from '../utils/surfaceMask.js';
+import { buildStrokeReliefGeometryNode, buildStrokeReliefChildAndRegion } from '../hseg/strokeReliefGeometry.js';
+import { buildMultiGuestEmbedGeometryNode, buildMultiGuestEmbedChildren } from '../hseg/multiGuestEmbedGeometry.js';
+import { buildPeriodicFoldHostNode, buildPeriodicFoldRoot } from '../hseg/periodicFoldGeometry.js';
+import { applyInverseTransform3D, isIdentityTransform } from '../utils/transform3D.js';
+import { buildTilingFoldFn, foldMaskSamplesForTiling } from '../utils/tilingFold.js';
+import { evaluateMaskAt, evaluateMaskDistance, maskHasContent } from '../utils/surfaceMask.js';
 import { ComplexShape2D } from '../Geometry/ComplexShape2d.js';
 import { TrianglePrimitive, ArcPrimitive } from '../Primitives/primaryDerivativePrimitives.js';
 import { CirclePrimitive, RegularPolygonPrimitive, PolytopePrimitive } from '../Primitives/regionPrimitives.js';
@@ -35,54 +39,14 @@ import { SpherePrimitive, BoxPrimitive, CylinderPrimitive,
          CapsulePrimitive, TorusPrimitive,
          ConePrimitive, InfinitePlanePrimitive } from '../Primitives/solidPrimitives.js';
 
-/**
- * Rotate a direction vector (no translation/pivot) FORWARD — host local
- * space -> host parent space.
- */
-function _forwardRotateDirection(dir, t) {
-  const rx = t.rotateX ?? 0, ry = t.rotateY ?? 0, rz = t.rotateZ ?? 0;
-  let x = dir.x, y = dir.y, z = dir.z;
-  if (rx !== 0) {
-    const c = Math.cos(rx), s = Math.sin(rx);
-    const ny = y*c - z*s, nz = y*s + z*c;
-    y = ny; z = nz;
-  }
-  if (ry !== 0) {
-    const c = Math.cos(ry), s = Math.sin(ry);
-    const nx = x*c + z*s, nz = -x*s + z*c;
-    x = nx; z = nz;
-  }
-  if (rz !== 0) {
-    const c = Math.cos(rz), s = Math.sin(rz);
-    const nx = x*c - y*s, ny = x*s + y*c;
-    x = nx; y = ny;
-  }
-  return { x, y, z };
-}
-
-/**
- * Convert one embed frame (from deriveEmbedFramesFromMask — positions/
- * directions in the HOST NODE'S OWN LOCAL, pre-transform space) into the
- * host's PARENT space — the space hostSDF/p actually operate in.
- */
-function _transformFrameToHostParentSpace(frame, hostTransform) {
-  const scale = hostTransform.scale ?? 1;
-  const safeScale = Math.abs(scale) > 1e-6 ? scale : 1e-6;
-  const c0 = applyForwardTransform3D(frame.c0, hostTransform);
-  const N  = _forwardRotateDirection(frame.N, hostTransform);
-  const T  = _forwardRotateDirection(frame.T, hostTransform);
-  const B = {
-    x: N.y*T.z - N.z*T.y,
-    y: N.z*T.x - N.x*T.z,
-    z: N.x*T.y - N.y*T.x,
-  };
-  return {
-    c0, N, T, B,
-    Sxx: frame.Sxx / safeScale,
-    Sxy: frame.Sxy / safeScale,
-    Syy: frame.Syy / safeScale,
-  };
-}
+// _forwardRotateDirection / transformFrameToHostParentSpace (host-local
+// -> host-parent-space frame conversion) now live entirely inside
+// src/hseg/maskGuestProjectionGeometry.js's buildMaskEmbedChildAndRegion,
+// reached from this file via buildMultiGuestEmbedGeometryNode — this file
+// no longer calls that conversion directly, so its own import of it was
+// removed in the true-sibling embedNode migration. GLSLEvaluator.js still
+// keeps its own separate copy for its (not-yet-migrated) GLSL-side
+// mask-driven frame codegen — unrelated to this file.
 
 /**
  * NodeEvaluator takes a NodeGraph and a query point, walks the graph
@@ -113,6 +77,18 @@ export class NodeEvaluator {
     // pass.
     this._regionRegistry = new RegionRegistry();
     this._embedRegionIds = new Map(); // cacheKey (embedNode id) → regionId
+    // Defense-in-depth cycle guard — NodeGraph.addEdge already rejects
+    // cycles at edge-creation time, and NodeGraph.deserialize/deserialise
+    // now validate on load too (see _assertAcyclic in NodeGraph.js). This
+    // catches whatever those two don't: any future path that mutates
+    // graph.edges directly without going through addEdge. Tracks nodes
+    // whose evaluate() call is CURRENTLY on the stack, not nodes already
+    // resolved — cleared in evaluate()'s finally block, so legitimate
+    // DAG sharing (two embedNode siblings both evaluating the same guest
+    // or host) is completely unaffected: the second evaluate() call for
+    // an already-finished node hits the _cache fast path before this set
+    // is ever consulted.
+    this._resolving = new Set();
   }
 
   setTime(t) {
@@ -141,13 +117,30 @@ export class NodeEvaluator {
       return this._cache.get(nodeId);
     }
 
-    const node = this.graph.nodes.get(nodeId);
-    if (!node) throw new Error(`Node ${nodeId} not found`);
+    // See constructor's comment on _resolving — this only fires for a
+    // genuine cycle (node X's own evaluation, still in progress, tries
+    // to re-enter evaluate(X)), never for legitimate shared-subgraph
+    // reuse, which always hits the _cache branch above first.
+    if (this._resolving.has(nodeId)) {
+      throw new Error(
+        `NodeEvaluator: cycle detected while evaluating node ${nodeId} — it depends, directly or ` +
+        `indirectly, on its own output. NodeGraph should have rejected this at edge-creation or load ` +
+        `time; reaching it here means a cyclic edge set got into the graph through some other path.`
+      );
+    }
+    this._resolving.add(nodeId);
 
-    let result = this._evaluateNode(node);
-    result = this._applyNodeTransform(node, result);
-    this._cache.set(nodeId, result);
-    return result;
+    try {
+      const node = this.graph.nodes.get(nodeId);
+      if (!node) throw new Error(`Node ${nodeId} not found`);
+
+      let result = this._evaluateNode(node);
+      result = this._applyNodeTransform(node, result);
+      this._cache.set(nodeId, result);
+      return result;
+    } finally {
+      this._resolving.delete(nodeId);
+    }
   }
 
   /**
@@ -584,21 +577,81 @@ export class NodeEvaluator {
 
       case 'embedNode': {
         const hostSDF  = this._resolveSDF(node, 'hostSdf');
-        const guestSDF = this._resolveSDF(node, 'guestSdf'); // may be null — guestSdf is now optional
+        const guestEdgesForGate = this.graph.getAllIncomingEdges(node.id, 'guestSdf');
         if (!hostSDF) return { result: () => Infinity };
 
         const hostEdgeForTiling = this.graph.getIncomingEdge(node.id, 'hostSdf');
         const hostNodeForTiling = hostEdgeForTiling ? this.graph.nodes.get(hostEdgeForTiling.fromNode) : null;
         const hostIsTiling = hostNodeForTiling && hostNodeForTiling.type === 'tilingNode';
-        const tilingFoldForEmbed = hostIsTiling
-          ? this._buildTilingFoldFn(hostNodeForTiling)
-          : null;
 
-        // Step 5 — target a specific named region on the host, if this
-        // embedNode's regionId param is set (>0). Everything downstream
-        // in this case already reads the LOCAL `hostMask` variable rather
-        // than `hostNodeForTiling.mask` directly, so this is the only
-        // line that needs to change for region-targeting to work.
+        // Task 3.3 (4c-narrow migration) — the tiling fold is now applied
+        // via periodicFoldGeometry.js's tagged 'periodicFold' HSEG mapper,
+        // replacing the old external tilingFoldForEmbed-applied-outside-
+        // the-tree construction. This ALSO fixes a real bug: hostSDF here
+        // (tiling's OWN resolved evaluator) already folds internally, so
+        // folding the point AGAIN externally before handing it to hostSDF
+        // double-folded — harmless when offsetX/offsetY are 0 (fold(x) is
+        // then idempotent), but NOT idempotent otherwise: buildTilingFoldFn
+        // subtracts the offset going in and never adds it back, so
+        // fold(fold(x)) != fold(x) whenever an offset is nonzero, silently
+        // misplacing any decoration on an offset tiling host.
+        //
+        // The fix: resolve the shape feeding the TILING NODE'S OWN 'sdf'
+        // input (tilingBaseSDF — the single, UNFOLDED representative
+        // tile) and build the embed's combine/region logic against THAT,
+        // wrapped in exactly one fold (buildPeriodicFoldHostNode's own
+        // mapper). Falls back to the old flat (non-tiling-aware)
+        // construction only in the degenerate case where the tiling node
+        // itself has nothing wired to its own 'sdf' port — there, hostSDF
+        // is already a constant Infinity function (see tilingNode's own
+        // NodeEvaluator case), so folding or not folding makes no
+        // observable difference.
+        // Unfolded base tile, WITH the tiling node's own isoOffset applied —
+        // tilingNode's evaluator computes fold(pt) -> base(...) - isoOffset,
+        // so a base resolved on its own must subtract the same offset or
+        // the tiled host renders isoOffset units too large/small. Same
+        // default rule as the tilingNode case: param, else 0.15 for curve
+        // primitives, else 0.
+        // CORRECTED (see periodicFoldGeometry.js's own header): the
+        // tiling node's OWN transform is now composed into the FOLD's
+        // mapper (buildPeriodicFoldHostNode's hostTransform param, passed
+        // at both call sites below) — it must run BEFORE folding, since
+        // periodX/Y/offsetX/Y are defined in the tiling node's own local
+        // frame. tilingBaseSDF below therefore only carries the VALUE
+        // half of the transform (iso-correction, the tiling node's own
+        // mapper, its own scale) — applied to whatever this function is
+        // called with, which by construction is always the ALREADY
+        // folded+transform-corrected point.
+        let tilingBaseSDF = null;
+        if (hostIsTiling) {
+          const rawBase = this._resolveSDF(hostNodeForTiling, 'sdf');
+          if (rawBase) {
+            const baseEdge = this.graph.getIncomingEdge(hostNodeForTiling.id, 'sdf');
+            const baseNodeT = baseEdge ? this.graph.nodes.get(baseEdge.fromNode) : null;
+            const isCurveBase = !!baseNodeT && ['lineSegment', 'triangle', 'arc'].includes(baseNodeT.type);
+            const iso = hostNodeForTiling.params.isoOffset ?? (isCurveBase ? 0.15 : 0);
+            const isoBase = iso === 0 ? rawBase : (pt, cs, t) => rawBase(pt, cs, t) - iso;
+
+            const tilingMapperFn = this._resolveMapper(hostNodeForTiling, 'mapper');
+            const rawTilingScale = hostNodeForTiling.transform?.scale ?? 1;
+            const safeTilingScale = Math.abs(rawTilingScale) > 1e-6 ? rawTilingScale : 1e-6;
+
+            tilingBaseSDF = (pt, cs = [], t = 0) => {
+              let d = isoBase(pt, cs, t);
+              if (tilingMapperFn) d = tilingMapperFn(d, t, 0);
+              return d * safeTilingScale;
+            };
+          }
+        }
+        const useTilingHSEG = hostIsTiling && !!tilingBaseSDF;
+        // Shared fold function — used to bring BOTH the anchor and any
+        // painted mask into the same local, representative-tile space
+        // tilingBaseSDF/foldedP already operate in. See
+        // foldMaskSamplesForTiling's own header and this file's embedNode
+        // case comments above for the full "two coordinate systems"
+        // rationale.
+        const tilingFoldFnForHSEG = useTilingHSEG ? buildTilingFoldFn(hostNodeForTiling.params) : null;
+
         const hostMask = node.params.regionId > 0
           ? (hostNodeForTiling?.regions?.find(r => r.id === node.params.regionId) ?? null)
           : (hostNodeForTiling ? hostNodeForTiling.mask : null);
@@ -608,157 +661,169 @@ export class NodeEvaluator {
         const { operation, anchorX, anchorY, anchorZ, regionSize, depth, edgeSoftness, seamSmoothness, width } = node.params;
 
         // ── NO-GUEST STROKE-RELIEF PATH ───────────────────────────────
-        if (!guestSDF) {
+        if (guestEdgesForGate.length === 0) {
           if (!isPaintMask) {
             return { result: (pt, cs = [], t = 0) => hostSDF(pt, cs, t) };
           }
 
-          const wStroke = Math.max(width ?? 0.06, 1e-4);
-          const dStroke = Math.max(depth ?? 0.08, 1e-4);
-          const softStroke = Math.min(Math.max(edgeSoftness ?? 0.15, 0), 0.9);
-          const seamStroke = seamSmoothness ?? 0;
-          const coreR = wStroke * (1 - softStroke);
-          const rejectBeyond = wStroke + dStroke; // cheap pre-check radius
+          const strokeParams = {
+            operation, width: width ?? 0.06, depth: depth ?? 0.08,
+            edgeSoftness: edgeSoftness ?? 0.15, seamSmoothness: seamSmoothness ?? 0,
+          };
+          const sourceDescriptor = { hostNodeId: hostNodeForTiling?.id ?? null, regionId: node.params.regionId ?? 0 };
 
-          const strokeFn = (pt, cs = [], t = 0) => {
-            const rawP = { x: pt.x, y: pt.y, z: pt.z || 0 };
-            const p = tilingFoldForEmbed ? tilingFoldForEmbed(rawP) : rawP;
-            const dHost = hostSDF(p, cs, t);
+          if (useTilingHSEG) {
+            // FIX: hostMask's sample positions are in local pre-transform
+            // space but NOT folded — fold them so they land in the SAME
+            // representative-tile space the relief's region/geometry
+            // functions actually receive at evaluation time.
+            const foldedMask = foldMaskSamplesForTiling(hostMask, tilingFoldFnForHSEG);
+            const callContext = { cs: [], t: 0 };
+            const wrappedHostAdapter = (foldedPoint) => tilingBaseSDF(foldedPoint, callContext.cs, callContext.t);
+            const { node: reliefNode, region: reliefRegion } =
+              buildStrokeReliefChildAndRegion(wrappedHostAdapter, foldedMask, strokeParams, sourceDescriptor);
+            const foldedHostNode = buildPeriodicFoldHostNode(
+              wrappedHostAdapter, hostNodeForTiling.params, [{ node: reliefNode, region: reliefRegion }], 8,
+              hostNodeForTiling.transform
+            );
+            const periodicEvaluatorFn = buildPeriodicFoldRoot(foldedHostNode, wrappedHostAdapter);
 
-            // Cheap reject BEFORE the (more expensive) real distance
-            // scan — most ray-march steps are nowhere near the stroke.
-            if (Math.abs(dHost) >= rejectBeyond) return dHost;
+            const strokeFn = (pt, cs = [], t = 0) => {
+              callContext.cs = cs;
+              callContext.t = t;
+              return periodicEvaluatorFn({ x: pt.x, y: pt.y, z: pt.z || 0 });
+            };
+            strokeFn._hsegTree = periodicEvaluatorFn._hsegTree;
+            return { result: strokeFn };
+          }
 
-            const dist = evaluateMaskDistance(hostMask, p);
-            if (!isFinite(dist) || dist >= rejectBeyond) return dHost;
+          const strokeReliefFn = buildStrokeReliefGeometryNode(hostSDF, hostMask, strokeParams, sourceDescriptor);
+          return { result: strokeReliefFn };
+        }
 
-            // "relief" is a RAW guest-like SDF value (negative = inside
-            // the stroke tube) — deliberately NEVER pre-negated by
-            // operation. Sign handling belongs entirely to the combiner
-            // below, exactly mirroring how the guest-projection path
-            // treats dGuest. Pre-negating this AND negating the combine
-            // step (an earlier version did both) cancels out and is why
-            // engrave previously had almost no visible effect.
-            const relief = Math.max(dist - wStroke, Math.abs(dHost) - dStroke);
+        // ── TRUE-SIBLING GUEST-PROJECTION PATH — HSEG multi-guest ───────
+        const guestConfigsParam = Array.isArray(node.params.guestConfigs) ? node.params.guestConfigs : [];
 
-            const combined = operation === 'engrave'
-              ? weightedRDifference(dHost, relief, seamStroke)
-              : weightedRUnion(dHost, relief, seamStroke);
+        const siblingSpecs = guestEdgesForGate.map((edge, i) => {
+          const guestResult = this.evaluate(edge.fromNode);
+          const guestFn = this._pickSDF(guestResult);
+          if (!guestFn) return null;
 
-            let edgeW = 1;
-            if (dist > coreR) {
-              const x = Math.min(1, (dist - coreR) / Math.max(wStroke - coreR, 1e-4));
-              edgeW = 1 - x * x * (3 - 2 * x);
-            }
+          const cfg = guestConfigsParam[i] ?? (i === 0 ? {
+            mode: useMask ? 'mask' : 'anchor',
+            anchorX, anchorY, anchorZ,
+            regionId: node.params.regionId ?? 0,
+          } : { mode: 'anchor', anchorX: 0, anchorY: 0, anchorZ: 0 });
 
-            return dHost + (combined - dHost) * edgeW;
+          if (cfg.mode !== 'anchor' && cfg.mode !== 'mask') {
+            throw new Error(
+              `embedNode ${node.id}: guestConfigs[${i}].mode must be 'anchor' or 'mask' (got ${JSON.stringify(cfg.mode)}).`
+            );
+          }
+
+          const siblingParams = {
+            operation:      cfg.operation      ?? operation,
+            regionSize:     cfg.regionSize     ?? (regionSize ?? 1.0),
+            depth:          cfg.depth          ?? (depth ?? 0.3),
+            edgeSoftness:   cfg.edgeSoftness   ?? (edgeSoftness ?? 0.25),
+            seamSmoothness: cfg.seamSmoothness ?? (seamSmoothness ?? 0),
           };
 
-          return { result: strokeFn };
-        }
+          if (cfg.mode === 'mask') {
+            const siblingMaskRaw = (cfg.regionId ?? 0) > 0
+              ? (hostNodeForTiling?.regions?.find(r => r.id === cfg.regionId) ?? null)
+              : hostNodeForTiling?.mask;
+            if (!maskHasContent(siblingMaskRaw)) return null;
 
-        // ── GUEST-PROJECTION PATH (unchanged) ──────────────────────────
-        let maskFootprintRadius = 0;
-        if (useMask) {
-          let mcx = 0, mcy = 0, mcz = 0;
-          hostMask.samples.forEach(s => { mcx += s.x; mcy += s.y; mcz += s.z; });
-          const sN = hostMask.samples.length || 1;
-          mcx /= sN; mcy /= sN; mcz /= sN;
-          let maxDist = 0;
-          hostMask.samples.forEach(s => {
-            const dx = s.x - mcx, dy = s.y - mcy, dz = s.z - mcz;
-            const d = Math.sqrt(dx*dx + dy*dy + dz*dz);
-            if (d > maxDist) maxDist = d;
-          });
-          const domePad = computeMaskDomeRadius(hostMask.samples, hostMask.falloffRadius);
-          const hostScale = Math.abs(hostNodeForTiling?.transform?.scale ?? 1);
-          maskFootprintRadius = (maxDist + domePad) * (hostScale > 1e-6 ? hostScale : 1);
-        }
+            // CORRECTED — the same "two coordinate systems" bug the
+            // anchor-mode sibling branch and the no-guest stroke-relief
+            // branch were already fixed for. Mask samples are recorded in
+            // the host's own LOCAL (pre-transform) space but were never
+            // folded into the representative tile; fold them here under a
+            // tiling host. hostTransform is passed as null in that case —
+            // a folded-space host has nothing left to forward-project
+            // frames into (see buildMaskEmbedRegion's transformFrameToHostParentSpace
+            // call, meaningless once host+mask already share tilingBaseSDF's
+            // local, folded space).
+            const siblingMask = useTilingHSEG
+              ? foldMaskSamplesForTiling(siblingMaskRaw, tilingFoldFnForHSEG)
+              : siblingMaskRaw;
 
-        const rawAnchor = { x: anchorX ?? 0, y: anchorY ?? 0, z: anchorZ ?? 0 };
-
-        let frames;
-        if (useMask) {
-          let rawFrames = deriveEmbedFramesFromMask(hostMask, 6);
-          if (rawFrames.length === 0) {
-            rawFrames = [{
-              c0: rawAnchor, T: {x:1,y:0,z:0}, B: {x:0,y:0,z:1}, N: {x:0,y:1,z:0},
-              Sxx: 0, Sxy: 0, Syy: 0,
-            }];
-          }
-          const hostTransform = hostNodeForTiling?.transform;
-          frames = (hostTransform && !isIdentityTransform(hostTransform))
-            ? rawFrames.map(f => _transformFrameToHostParentSpace(f, hostTransform))
-            : rawFrames;
-        } else {
-          // Region-cached — see _computeEmbedFrameField. Previously this
-          // called buildAdaptiveFrameField fresh on every evaluation of
-          // this embedNode, with NO memoization at all (unlike
-          // GLSLEvaluator's now-region-backed cache), even though the vast
-          // majority of evaluator.invalidate() calls that trigger a
-          // rebuild have nothing to do with this embed's own anchor/host.
-          frames = this._computeEmbedFrameField(
-            hostEdgeForTiling.fromNode, hostSDF, rawAnchor, regionSize ?? 1.0, node.id
-          );
-        }
-
-        let rs;
-        if (useMask) {
-          const userScale = hostMask.mode === 'curvatureFlood'
-            ? Math.max(regionSize ?? 1.0, 0.05)
-            : 1;
-          rs = Math.max(maskFootprintRadius * userScale, 1e-4);
-        } else {
-          rs = regionSize ?? 1.0;
-        }
-
-        const bandwidth = useMask
-          ? defaultFrameBandwidth(Math.max(maskFootprintRadius, 1e-4), frames.length)
-          : defaultFrameBandwidth(rs, frames.length);
-
-        const sdfFn = (pt, cs = [], t = 0) => {
-          const rawP = { x: pt.x, y: pt.y, z: pt.z || 0 };
-          const p = tilingFoldForEmbed ? tilingFoldForEmbed(rawP) : rawP;
-          const dHost = hostSDF(p, cs, t);
-
-          const { localX, localY, localZ } = evaluateBlendedFrame(frames, p, bandwidth);
-
-          const tangentialR2 = localX*localX + localY*localY;
-          const tangentialR  = Math.sqrt(tangentialR2);
-          const absDHost     = Math.abs(dHost);
-
-          if (tangentialR >= rs || absDHost >= depth) return dHost;
-
-          const dGuest = guestSDF({ x: localX, y: localY, z: localZ }, cs, t);
-          const seamSm = seamSmoothness ?? 0;
-          const embedded = operation === 'engrave'
-            ? weightedRDifference(dHost, dGuest, seamSm)
-            : weightedRUnion(dHost, dGuest, seamSm);
-
-          const FALLOFF_FRACTION = Math.min(Math.max(edgeSoftness ?? 0.25, 0), 0.9);
-          const innerR = rs * (1 - FALLOFF_FRACTION);
-          const innerD = depth * (1 - FALLOFF_FRACTION);
-
-          let wT = 1;
-          if (tangentialR > innerR) {
-            const x = (tangentialR - innerR) / (rs - innerR);
-            wT = 1 - (x * x * (3 - 2 * x));
-          }
-          let wD = 1;
-          if (absDHost > innerD) {
-            const x = (absDHost - innerD) / (depth - innerD);
-            wD = 1 - (x * x * (3 - 2 * x));
-          }
-          let w = wT * wD;
-
-          if (useMask && hostMask.mode !== 'curvatureFlood') {
-            w = evaluateMaskAt(hostMask, p);
+            return {
+              guestSDF: guestFn, mode: 'mask',
+              mask: siblingMask,
+              hostTransform: useTilingHSEG ? null : (hostNodeForTiling?.transform ?? null),
+              params: siblingParams,
+              precomputed: null,
+              sourceDescriptor: { hostNodeId: hostNodeForTiling?.id ?? null, regionId: cfg.regionId ?? 0 },
+            };
           }
 
-          return embedded * w + dHost * (1 - w);
-        };
+          const anchor = { x: cfg.anchorX ?? 0, y: cfg.anchorY ?? 0, z: cfg.anchorZ ?? 0 };
+          const rs = siblingParams.regionSize ?? 1.0;
 
-        return { result: sdfFn };
+          // CORRECTED: frame-building and the anchor itself must live in
+          // the SAME local, already-folded space `foldedP` is evaluated
+          // in — not world space against the host's self-transforming,
+          // self-folding evaluator. That mismatch is exactly what
+          // produced frames that never line up with the query point
+          // (the "street address vs GPS coordinates" bug). regionSize
+          // ALSO converts to local units (÷ scale) because it gates a
+          // POSITION-space tangential distance — unlike depth, which
+          // gates the VALUE-space dHost, already re-scaled by `* scale`
+          // in tilingBaseSDF's own definition above.
+          let frames, effectiveAnchor;
+          if (useTilingHSEG) {
+            const localAnchor = tilingFoldFnForHSEG(applyInverseTransform3D(anchor, hostNodeForTiling.transform));
+            const rawTilingScale = hostNodeForTiling.transform?.scale ?? 1;
+            const safeTilingScale = Math.abs(rawTilingScale) > 1e-6 ? rawTilingScale : 1e-6;
+            const localRs = rs / safeTilingScale;
+            siblingParams.regionSize = localRs; // keep the region-test threshold consistent with these LOCAL-space frames
+            frames = this._computeEmbedFrameField(
+              hostEdgeForTiling.fromNode, tilingBaseSDF, localAnchor, localRs, `${node.id}:g${i}`
+            );
+            effectiveAnchor = localAnchor;
+          } else {
+            frames = this._computeEmbedFrameField(
+              hostEdgeForTiling.fromNode, hostSDF, anchor, rs, `${node.id}:g${i}`
+            );
+            effectiveAnchor = anchor;
+          }
+          const bandwidth = defaultFrameBandwidth(siblingParams.regionSize, frames.length);
+
+          return {
+            guestSDF: guestFn, mode: 'anchor', anchor: effectiveAnchor,
+            params: siblingParams,
+            precomputed: { frames, bandwidth },
+            sourceDescriptor: { hostNodeId: hostEdgeForTiling.fromNode },
+          };
+        }).filter(Boolean);
+
+        if (siblingSpecs.length === 0) {
+          return { result: (pt, cs = [], t = 0) => hostSDF(pt, cs, t) };
+        }
+
+        if (useTilingHSEG) {
+          const callContext = { originalPoint: { x: 0, y: 0, z: 0 }, cs: [], t: 0 };
+          const wrappedHostAdapter = (foldedPoint) => {
+            callContext.originalPoint = foldedPoint;
+            return tilingBaseSDF(foldedPoint, callContext.cs, callContext.t);
+          };
+          const children = buildMultiGuestEmbedChildren(tilingBaseSDF, siblingSpecs, callContext);
+          const foldedHostNode = buildPeriodicFoldHostNode(wrappedHostAdapter, hostNodeForTiling.params, children, 8, hostNodeForTiling.transform);
+          const periodicEvaluatorFn = buildPeriodicFoldRoot(foldedHostNode, wrappedHostAdapter);
+
+          const sdfFn = (pt, cs = [], t = 0) => {
+            callContext.cs = cs;
+            callContext.t = t;
+            return periodicEvaluatorFn({ x: pt.x, y: pt.y, z: pt.z || 0 });
+          };
+          sdfFn._hsegTree = periodicEvaluatorFn._hsegTree;
+          return { result: sdfFn };
+        }
+
+        const multiGuestFn = buildMultiGuestEmbedGeometryNode(hostSDF, siblingSpecs, { maxDepth: 8 });
+        return { result: multiGuestFn };
       }
 
       case 'ifsBlend': {
@@ -1529,55 +1594,12 @@ export class NodeEvaluator {
    * call sites simple. If they ever drift apart, that's a signal to
    * properly extract a shared fold utility at that point.
    */
+  /**
+   * Now a thin wrapper — logic extracted to src/utils/tilingFold.js so
+   * src/hseg/'s equivalence work can call the EXACT SAME fold, not a
+   * reimplementation. Pure extraction; behavior unchanged.
+   */
   _buildTilingFoldFn(tilingNode) {
-    const { lattice, periodX, periodY, offsetX, offsetY, extent, countX, countY } = tilingNode.params;
-    const finite = extent === 'finite';
-    const clampIdx = (v, half) => Math.max(-half, Math.min(half, v));
-    const hx = Math.floor(Math.round(countX ?? 3) / 2);
-    const hy = Math.floor(Math.round(countY ?? 3) / 2);
-
-    const foldSquare = (pt) => {
-      const x = pt.x - offsetX, y = pt.y - offsetY;
-      if (finite) {
-        const ix = clampIdx(Math.round(x / periodX), hx);
-        const iy = clampIdx(Math.round(y / periodY), hy);
-        return { x: x - ix * periodX, y: y - iy * periodY, z: pt.z };
-      }
-      const tx = ((x + periodX / 2) % periodX + periodX) % periodX - periodX / 2;
-      const ty = ((y + periodY / 2) % periodY + periodY) % periodY - periodY / 2;
-      return { x: tx, y: ty, z: pt.z };
-    };
-
-    const foldHexTri = (pt, divisor) => {
-      const x = pt.x - offsetX, y = pt.y - offsetY;
-      const p = periodX / divisor;
-      const a1x = p, a1y = 0, a2x = p * 0.5, a2y = p * Math.sqrt(3) / 2;
-      const det = a1x * a2y - a1y * a2x;
-      const u = (a2y * x - a2x * y) / det;
-      const v = (-a1y * x + a1x * y) / det;
-      let ru = Math.round(u), rv = Math.round(v);
-      if (finite) { ru = clampIdx(ru, hx); rv = clampIdx(rv, hy); }
-      return { x: x - (ru * a1x + rv * a2x), y: y - (ru * a1y + rv * a2y), z: pt.z };
-    };
-
-    const foldBrick = (pt) => {
-      const x = pt.x - offsetX, y = pt.y - offsetY;
-      if (finite) {
-        const rowIdx = clampIdx(Math.round(y / periodY), hy);
-        const xOff = ((rowIdx % 2) + 2) % 2 === 0 ? 0 : periodX / 2;
-        const ix = clampIdx(Math.round((x + xOff) / periodX), hx);
-        return { x: x - ix * periodX - xOff, y: y - rowIdx * periodY, z: pt.z };
-      }
-      const row  = Math.floor(((y + periodY / 2) % periodY + periodY) % periodY / (periodY / 2));
-      const xOff = row % 2 === 0 ? 0 : periodX / 2;
-      const tx   = ((x + xOff + periodX / 2) % periodX + periodX) % periodX - periodX / 2;
-      const ty   = ((y + periodY / 2) % periodY + periodY) % periodY - periodY / 2;
-      return { x: tx, y: ty, z: pt.z };
-    };
-
-    if (lattice === 'hexagonal')  return (pt) => foldHexTri(pt, 1);
-    if (lattice === 'triangular') return (pt) => foldHexTri(pt, Math.sqrt(3));
-    if (lattice === 'brick')      return foldBrick;
-    return foldSquare;
+    return buildTilingFoldFn(tilingNode.params);
   }
 }
