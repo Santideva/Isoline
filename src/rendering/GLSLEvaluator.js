@@ -48,6 +48,7 @@ import { buildPeriodicFoldHostNode, buildPeriodicFoldRoot } from '../hseg/period
 import { buildTilingFoldFn, foldMaskSamplesForTiling, certifySeamClearance, warnOnce } from '../utils/tilingFold.js';
 import { buildAdaptiveFrameField, evaluateBlendedFrame, defaultFrameBandwidth } from '../utils/frameField.js';
 import { RegionRegistry } from '../graph/RegionRegistry.js';
+import { getImportedAsset, getImportedAssetVolume, requestAssetVolume } from '../import/ImportGeometry.js';
 
 
 // Task 1 (HSEG compiler/render unification) — a shared, harmless stub
@@ -130,7 +131,7 @@ function _transformFrameToHostParentSpaceGLSL(frame, hostTransform) {
 // Node types that produce a 3D SDF (float fn(vec3 p))
 const SOLID_TYPES = new Set([
 
-  'sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane'
+  'sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane', 'importedGeometry'
 ]);
 
 // Node types that bridge 2D→3D
@@ -1575,6 +1576,58 @@ ${embedMaskFnName ? `  w = ${embedMaskFnName}(${tilingFoldGLSL ? 'foldedP' : 'p'
 }`;
   }
 
+  /**
+   * Declares (once per generate() pass) the sampler and lookup functions for one baked distance volume, and registers its
+   * texture in this.vecUniforms. Returns the GLSL function name: float vol_<key>(vec3 q), with q in the mesh's own (local)
+   * space. Atlas layout and encoding: meshDistance.js, section 4.
+   */
+  _declareVolumeGLSL(assetId, vol) {
+    const key = `${String(assetId).slice(0, 12)}_${vol.nx}x${vol.ny}x${vol.nz}`;
+    const decls = this._maskFnDecls;
+    if (!decls._vols) decls._vols = new Map();
+    if (decls._vols.has(key)) return decls._vols.get(key);
+
+    const lit = (v) => { const s = Number(v).toExponential(9); return v < 0 ? `(${s})` : s; };   // scale-safe float literal
+    const fl = (n) => `${n}.0`;
+    const samp = `u_vol_${key}`, fn = `vol_${key}`;
+    const NX = fl(vol.nx), NY = fl(vol.ny), NZ = fl(vol.nz), TX = fl(vol.tilesX), W = fl(vol.width), H = fl(vol.height);
+    const CELL = lit(vol.cell), RANGE = lit(vol.range), OX = lit(vol.origin[0]), OY = lit(vol.origin[1]), OZ = lit(vol.origin[2]);
+
+    decls.push(`
+// baked distance volume ${key}: ${vol.nx}x${vol.ny}x${vol.nz} lattice, band +-${vol.range}
+uniform highp sampler2D ${samp};
+float ${fn}_at(float i, float j, float k) {
+  float ty = floor(k / ${TX});
+  float tx = k - ty * ${TX};
+  vec2 uv = (vec2(tx * ${NX} + i, ty * ${NY} + j) + 0.5) / vec2(${W}, ${H});
+  vec4 c = texture2D(${samp}, uv);
+  float hi = floor(c.r * 255.0 + 0.5);
+  float lo = floor(c.g * 255.0 + 0.5);
+  return ((hi * 256.0 + lo) / 65535.0 * 2.0 - 1.0) * ${RANGE};
+}
+float ${fn}(vec3 q) {
+  vec3 g = (q - vec3(${OX}, ${OY}, ${OZ})) / ${CELL};
+  vec3 gc = clamp(g, vec3(0.0), vec3(${NX} - 1.0, ${NY} - 1.0, ${NZ} - 1.0));
+  float outside = length(g - gc) * ${CELL};
+  if (outside > 0.0) return ${RANGE} + outside;   // a true lower bound; no texture reads needed
+  vec3 f = min(floor(gc), vec3(${NX} - 2.0, ${NY} - 2.0, ${NZ} - 2.0));
+  vec3 t = gc - f;
+  float c000 = ${fn}_at(f.x,       f.y,       f.z);
+  float c100 = ${fn}_at(f.x + 1.0, f.y,       f.z);
+  float c010 = ${fn}_at(f.x,       f.y + 1.0, f.z);
+  float c110 = ${fn}_at(f.x + 1.0, f.y + 1.0, f.z);
+  float c001 = ${fn}_at(f.x,       f.y,       f.z + 1.0);
+  float c101 = ${fn}_at(f.x + 1.0, f.y,       f.z + 1.0);
+  float c011 = ${fn}_at(f.x,       f.y + 1.0, f.z + 1.0);
+  float c111 = ${fn}_at(f.x + 1.0, f.y + 1.0, f.z + 1.0);
+  return mix(mix(mix(c000, c100, t.x), mix(c010, c110, t.x), t.y),
+             mix(mix(c001, c101, t.x), mix(c011, c111, t.x), t.y), t.z);
+}`);
+    this.vecUniforms.set(samp, { size: 'texture', data: vol.data, width: vol.width, height: vol.height });
+    decls._vols.set(key, fn);
+    return fn;
+  }
+
   /** Bake a vec3 as a GLSL literal. */
   _f3(v) { return `vec3(${this._f(v.x)}, ${this._f(v.y)}, ${this._f(v.z)})`; }
 
@@ -2447,6 +2500,36 @@ float ${fn}(vec3 p) {
         return `// plane node ${node.id}
 float ${fn}(vec3 p) {
   return dot(p, normalize(vec3(${nx}, ${ny}, ${nz}))) - ${off};
+}`;
+      }
+
+      case 'importedGeometry': {
+        const asset = getImportedAsset(node.params.assetId);
+        if (!asset) return this._fallback3D(fn, node.id, 'importedGeometry: asset not loaded');
+        const vol = getImportedAssetVolume(node.params.assetId);
+        if (vol) {
+          const volFn = this._declareVolumeGLSL(asset.id, vol);
+          return `// importedGeometry node ${node.id}: lookup in the baked distance volume (${vol.nx}x${vol.ny}x${vol.nz}, cell ${vol.cell})
+float ${fn}(vec3 p) {
+  return ${volFn}(p);
+}`;
+        }
+        // No volume yet: start (or continue) the bake in the background and draw the mesh's bounding box until it is
+        // ready. The scene regenerates its shader by itself when the bake ends.
+        requestAssetVolume(asset.id);
+        const b = asset.geometry.bounds;
+        const c = [0, 1, 2].map(k => (b.min[k] + b.max[k]) / 2);
+        const h = [0, 1, 2].map(k => b.size[k] / 2);
+        this._importedWarned = this._importedWarned || new Set();
+        if (!this._importedWarned.has(node.id)) {
+          this._importedWarned.add(node.id);
+          console.info(`importedGeometry node ${node.id}: the distance volume for the Ray March view is being baked in the background; ` +
+            `until it is ready the bounding box is drawn (CPU render modes, picking and STL export already use the real mesh).`);
+        }
+        return `// importedGeometry node ${node.id} — PLACEHOLDER (bounding box) until the distance volume is baked
+float ${fn}(vec3 p) {
+  vec3 q = abs(p - vec3(${this._f(c[0])}, ${this._f(c[1])}, ${this._f(c[2])})) - vec3(${this._f(h[0])}, ${this._f(h[1])}, ${this._f(h[2])});
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
 }`;
       }
 

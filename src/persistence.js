@@ -6,7 +6,12 @@ import { logger } from './utils/logger.js';
 import { ComplexShape2D } from './Geometry/ComplexShape2d.js';
 import { ComplexPrimitive2D } from './Primitives/ComplexPrimitive2d.js';
 import { TrianglePrimitive, ArcPrimitive } from './Primitives/primaryDerivativePrimitives.js';
-
+import {
+  exportAssetRecord, importAssetRecord, exportVolumeRecord, importVolumeRecord,
+  getImportedAsset, getImportedAssetVolume,
+} from './import/ImportGeometry.js';
+import { Macro } from './hseg/Macro.js';
+import { canonicalStringify } from './utils/fingerprint.js';
 // =============================================================================
 // 1. SETUP: Initialize Dexie Database and Define Schema
 // =============================================================================
@@ -27,6 +32,26 @@ db.version(2).stores({
   shapes:   'id, type, createdAt',
   metadata: 'key',
   scenes:   'name'
+});
+
+// Version 3: the library. Models and their baked 3D data get their own tables (keyed by content fingerprint),
+// and each scene lists the library items it needs, so unused items can be found and removed.
+db.version(3).stores({
+  shapes:   'id, type, createdAt',
+  metadata: 'key',
+  scenes:   'name, *assetIds',
+  assets:   'id, kind, savedAt',
+  blobs:    'key, assetId',
+});
+
+// Version 4: frozen parts (Macros) live in the library too. A scene lists the ones it uses (macroIds), and a library item
+// lists the models it needs (deps), so nothing is removed while something still uses it.
+db.version(4).stores({
+  shapes:   'id, type, createdAt',
+  metadata: 'key',
+  scenes:   'name, *assetIds, *macroIds',
+  assets:   'id, kind, savedAt, *deps',
+  blobs:    'key, assetId',
 });
 
 // =============================================================================
@@ -578,18 +603,99 @@ export function initializeSaveFeature(gui) {
  * @returns {Promise<boolean>}
  */
 export async function saveScene(nodeGraph, name = 'autosave', meta = {}) {
+  const report = {
+    ok: false, name, assetsSaved: 0, assetsAlreadyStored: 0, volumesSaved: 0,
+    macrosSaved: 0, macrosAlreadyStored: 0, macrosNotSaved: [],
+    missingAssets: [], bytesWritten: 0, elapsedMs: 0, error: null,
+  };
+  saveScene.lastReport = report;
+  const t0 = performance.now();
   try {
-    const data = {
-      name,
-      savedAt:    Date.now(),
-      nodeGraph:  nodeGraph.serialize(),
+    // 1. Frozen parts become plain, storable pieces (or we record why one cannot be stored).
+    const frozen = [];
+    for (const [nid, node] of nodeGraph.nodes) {
+      if (!node._macro) continue;
+      let r;
+      try { r = node._macro.toRecord(); } catch (e) { r = { ok: false, reason: e.message }; }
+      if (!r.ok) { report.macrosNotSaved.push({ nodeId: nid, reason: r.reason }); continue; }
+      const keys = await _macroKeys(r.library);
+      frozen.push({ nodeId: nid, ...keys, library: r.library, instance: r.instance, data: r.data, deps: _depsOfDefinition(r.library.definition) });
+    }
+    const macroIds = [...new Set(frozen.map(f => f.id))];
+
+    // 2. Models: the ones nodes use, plus the ones frozen parts declare.
+    const ids = [...new Set([..._assetIdsOfGraph(nodeGraph), ...frozen.flatMap(f => f.deps)])];
+    const storedAssets = new Set((await db.assets.bulkGet(ids)).filter(Boolean).map(r => r.id));
+    const storedMacros = new Set((await db.assets.bulkGet(macroIds)).filter(Boolean).map(r => r.id));
+    const storedVolumes = new Map((await db.blobs.bulkGet(ids.map(id => `vol:${id}`))).filter(Boolean).map(r => [r.assetId, r]));
+    const assetRecs = [], volumeRecs = [], macroRecs = [], macroBlobs = [];
+    for (const id of ids) {
+      if (storedAssets.has(id)) {
+        report.assetsAlreadyStored++;
+      } else {
+        const rec = exportAssetRecord(id);
+        if (!rec) { report.missingAssets.push(id); continue; }     // neither in memory nor stored: nothing to save
+        assetRecs.push(rec);
+      }
+      const vrec = exportVolumeRecord(id);
+      const old = storedVolumes.get(id);
+      if (vrec && (!old || old.volume.params.resolutionUsed < vrec.volume.params.resolutionUsed)) volumeRecs.push(vrec);
+    }
+    for (const mid of macroIds) {
+      if (storedMacros.has(mid)) { report.macrosAlreadyStored++; continue; }
+      const f = frozen.find(x => x.id === mid);
+      macroRecs.push({
+        id: mid, kind: 'macro', schema: f.library.schema, definitionId: f.definitionId, definition: f.library.definition,
+        materializer: f.library.materializer, options: f.library.options, deps: f.deps, savedAt: Date.now(),
+      });
+      macroBlobs.push({ key: `macro:${mid}`, assetId: mid, kind: 'macro-grid', data: f.data });
+    }
+
+    // 3. Enough room? (Refuse BEFORE writing anything.)
+    const bytes = assetRecs.reduce((s, r) => s + r.positions.byteLength + r.indices.byteLength, 0) +
+                  volumeRecs.reduce((s, r) => s + r.volume.data.byteLength, 0) +
+                  macroBlobs.reduce((s, b) => s + b.data.byteLength, 0);
+    const space = await _checkStorage(bytes);
+    if (!space.ok) throw new Error(space.message);
+
+    const prev = await db.scenes.get(name);
+    const prevIds = (prev && prev.assetIds) || [];
+    const prevMacroIds = (prev && prev.macroIds) || [];
+    const scene = {
+      name, savedAt: Date.now(), format: 3,
+      nodeGraph: nodeGraph.serialize(),
       renderMode: meta.renderMode || 'marchingSquares',
+      assetIds: ids,                  // the models this scene needs
+      macroIds,                       // the frozen parts (library items) this scene needs
+      macros: frozen.map(f => ({ nodeId: f.nodeId, macroId: f.id, ...f.instance })),   // which node each belongs to + this copy's check-codes
+      macrosNotSaved: report.macrosNotSaved,
     };
-    await db.scenes.put(data);
-    logger.info(`Scene saved: "${name}" (renderMode: ${data.renderMode})`);
+
+    // 4. All or nothing: models, frozen parts, baked data and the scene are written in one transaction.
+    await db.transaction('rw', db.assets, db.blobs, db.scenes, async () => {
+      if (assetRecs.length || macroRecs.length) await db.assets.bulkPut([...assetRecs.map(r => ({ ...r, savedAt: Date.now() })), ...macroRecs]);
+      if (volumeRecs.length || macroBlobs.length) await db.blobs.bulkPut([...volumeRecs, ...macroBlobs]);
+      await db.scenes.put(scene);
+    });
+
+    // 5. Things this scene used to need but no longer does: remove them if nothing else uses them.
+    await pruneUnusedAssets([...prevMacroIds.filter(id => !macroIds.includes(id)), ...prevIds.filter(id => !ids.includes(id))]);
+
+    report.ok = true;
+    report.assetsSaved = assetRecs.length;
+    report.volumesSaved = volumeRecs.length;
+    report.macrosSaved = macroRecs.length;
+    report.bytesWritten = bytes;
+    report.elapsedMs = performance.now() - t0;
+    if (report.macrosNotSaved.length) logger.warn(`saveScene: ${report.macrosNotSaved.length} frozen node(s) were NOT saved as frozen: ${report.macrosNotSaved.map(m => `node ${m.nodeId} (${m.reason})`).join('; ')}. They will load as live.`);
+    if (report.missingAssets.length) logger.warn(`saveScene: ${report.missingAssets.length} model(s) used by this scene are not available anywhere and could not be saved.`);
+    logger.info(`Scene saved: "${name}" (${report.assetsSaved} new model(s), ${report.volumesSaved} baked data set(s), ${report.macrosSaved} new frozen part(s), ${(bytes / 1048576).toFixed(1)} MB)`);
     return true;
   } catch (e) {
-    logger.error(`saveScene failed: ${e.message}`);
+    const quota = e && (e.name === 'QuotaExceededError' || (e.inner && e.inner.name === 'QuotaExceededError'));
+    report.error = quota ? 'The browser ran out of storage while saving. Nothing was changed.' : (e && e.message) || String(e);
+    report.elapsedMs = performance.now() - t0;
+    logger.error(`saveScene failed: ${report.error}`);
     return false;
   }
 }
@@ -718,11 +824,16 @@ export async function loadScene(name = 'autosave', nodeGraph) {
       logger.warn(`loadScene: no scene named "${name}"`);
       return null;
     }
+    // Models and their baked data first, so nodes (and later, frozen Macros) that depend on them find them already loaded.
+    const loadReport = await _restoreAssetsForScene(data);
+    const macroPrep = await _prepareMacrosForScene(data);   // reads the stored frozen parts (the graph is not touched yet)
     const ok = nodeGraph.deserialize(data.nodeGraph);
     if (ok) {
+      data.loadReport = loadReport;
       // Migrate any legacy params-based position data into transform blocks
       // BEFORE anything else (evaluator, UI, mesh rebuild) reads the graph.
       _migrateLegacyPositions(nodeGraph);
+      _attachMacrosToGraph(nodeGraph, macroPrep, loadReport);   // frozen parts come back: valid, or stale with the reason
 
       logger.info(`Scene loaded: "${name}" (saved ${new Date(data.savedAt).toLocaleString()}, renderMode: ${data.renderMode || 'marchingSquares'})`);
       return data;
@@ -755,7 +866,9 @@ export async function listScenes() {
  */
 export async function deleteScene(name) {
   try {
+    const old = await db.scenes.get(name);
     await db.scenes.delete(name);
+    if (old) await pruneUnusedAssets([...(old.macroIds || []), ...(old.assetIds || [])]);
     logger.info(`Scene deleted: "${name}"`);
     return true;
   } catch (e) {
@@ -789,6 +902,10 @@ if (typeof window !== 'undefined') {
     loadScene,
     listScenes,
     deleteScene,
+    pruneUnusedAssets,
+    storageSummary,
+    setMacroBridge,
+    lastSaveReport: () => saveScene.lastReport,
 
     // optional legacy access
     _legacyLoadScene,
@@ -796,3 +913,179 @@ if (typeof window !== 'undefined') {
   };
 }
 
+// =============================================================================
+// 11. LIBRARY SUPPORT (models, baked 3D data, frozen parts)
+// =============================================================================
+
+let _persistAsked = false;
+let _macroBridge = null;
+const _mb = (n) => (n / 1048576).toFixed(1);
+
+/** SceneManager tells us how to check a restored frozen part against the live graph. */
+export function setMacroBridge(bridge) { _macroBridge = bridge; }
+
+/** Ids of the imported models a graph uses. */
+function _assetIdsOfGraph(nodeGraph) {
+  const ids = new Set();
+  nodeGraph.nodes.forEach((n) => { if (n.type === 'importedGeometry' && n.params && n.params.assetId) ids.add(n.params.assetId); });
+  return [...ids];
+}
+
+/** Same, for a scene saved by an older version that has no list of its own. */
+function _assetIdsFromSerialized(ng) {
+  const ids = new Set();
+  ((ng && ng.nodes) || []).forEach((n) => { if (n.type === 'importedGeometry' && n.params && n.params.assetId) ids.add(n.params.assetId); });
+  return [...ids];
+}
+
+/** The models a stored construction declares it needs. */
+function _depsOfDefinition(def) {
+  const ids = new Set();
+  ((def && def.nodes) || []).forEach((n) => { if (n.type === 'importedGeometry' && n.params && n.params.assetId) ids.add(n.params.assetId); });
+  return [...ids];
+}
+
+async function _sha256Hex(text) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** A frozen part's library key (what it IS: construction + how it was baked), and the key of its construction alone. */
+async function _macroKeys(lib) {
+  const id = await _sha256Hex(canonicalStringify({ kind: 'macro', schema: lib.schema, definition: lib.definition, materializer: lib.materializer }));
+  const definitionId = await _sha256Hex(canonicalStringify({ kind: 'macro-definition', schema: lib.schema, definition: lib.definition }));
+  return { id, definitionId };
+}
+
+/** Is there room for this many bytes? Also asks the browser (once) not to throw our data away. */
+async function _checkStorage(neededBytes) {
+  try {
+    if (!_persistAsked && navigator.storage && navigator.storage.persist) { _persistAsked = true; navigator.storage.persist(); }
+    if (navigator.storage && navigator.storage.estimate) {
+      const { quota, usage } = await navigator.storage.estimate();
+      if (quota && usage != null && quota - usage < neededBytes * 1.25) {
+        return { ok: false, message: `Not enough browser storage: this save needs about ${_mb(neededBytes)} MB but only ${_mb(Math.max(0, quota - usage))} MB is free. Nothing was changed.` };
+      }
+    }
+  } catch (e) { /* the estimate is best effort */ }
+  return { ok: true };
+}
+
+/**
+ * Removes stored items that nothing uses any more, and returns the removed ids.
+ *   a model       is used by scenes that list it, and by frozen parts that declare it
+ *   a frozen part is used by scenes that list it
+ * Removing a frozen part can free the models it needed, so those are checked again.
+ */
+export async function pruneUnusedAssets(candidateIds) {
+  const removed = [];
+  const queue = [...new Set(candidateIds)];
+  while (queue.length) {
+    const id = queue.shift();
+    if (removed.includes(id)) continue;
+    const rec = await db.assets.get(id);
+    if (!rec) { await db.blobs.where('assetId').equals(id).delete(); continue; }
+    const users = rec.kind === 'macro'
+      ? await db.scenes.where('macroIds').equals(id).count()
+      : (await db.scenes.where('assetIds').equals(id).count()) + (await db.assets.where('deps').equals(id).count());
+    if (users > 0) continue;
+    await db.transaction('rw', db.assets, db.blobs, async () => {
+      await db.assets.delete(id);
+      await db.blobs.where('assetId').equals(id).delete();
+    });
+    removed.push(id);
+    if (rec.kind === 'macro' && Array.isArray(rec.deps)) rec.deps.forEach(d => queue.push(d));
+  }
+  return removed;
+}
+
+/** A small summary of what the library holds (reads only the keys, never the big arrays). */
+export async function storageSummary() {
+  const out = {
+    scenes: await db.scenes.count(), assets: await db.assets.count(), volumes: await db.blobs.count(),
+    macros: await db.assets.where('kind').equals('macro').count(),
+    assetIds: await db.assets.toCollection().primaryKeys(), usageMB: null, quotaMB: null,
+  };
+  try {
+    if (navigator.storage && navigator.storage.estimate) {
+      const e = await navigator.storage.estimate();
+      out.usageMB = +(e.usage / 1048576).toFixed(1); out.quotaMB = +(e.quota / 1048576).toFixed(0);
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+/** Loads every model (and baked data) a scene needs into memory. Never throws for a missing model: it reports it. */
+async function _restoreAssetsForScene(data) {
+  const t0 = performance.now();
+  const ids = Array.isArray(data.assetIds) ? data.assetIds : _assetIdsFromSerialized(data.nodeGraph);
+  const dropped = (data.macrosNotSaved || []).map(x => (x && typeof x === 'object' ? x : { nodeId: x, reason: 'not saved by an older version' }));
+  const report = { assetsRestored: 0, assetsAlreadyLoaded: 0, volumesRestored: 0, missingAssets: [], macrosDropped: dropped, elapsedMs: 0 };
+  for (const id of ids) {
+    if (getImportedAsset(id)) {
+      report.assetsAlreadyLoaded++;
+    } else {
+      const rec = await db.assets.get(id);
+      if (!rec) { report.missingAssets.push(id); continue; }
+      try { importAssetRecord(rec); report.assetsRestored++; }
+      catch (e) { logger.error(`loadScene: stored model ${String(id).slice(0, 12)}... could not be restored: ${e.message}`); report.missingAssets.push(id); continue; }
+    }
+    if (!getImportedAssetVolume(id)) {
+      const vrec = await db.blobs.get(`vol:${id}`);
+      if (vrec && importVolumeRecord(vrec)) report.volumesRestored++;
+    }
+  }
+  if (report.macrosDropped.length) logger.warn(`loadScene: ${report.macrosDropped.length} node(s) were frozen when this scene was saved but the freeze could not be stored: ${report.macrosDropped.map(d => `node ${d.nodeId} (${d.reason})`).join('; ')}. They are live again.`);
+  if (report.missingAssets.length) logger.warn(`loadScene: ${report.missingAssets.length} model(s) this scene needs are missing; they will show as empty space.`);
+  report.elapsedMs = performance.now() - t0;
+  return report;
+}
+
+/** Reads the stored frozen parts a scene needs and checks that they are intact. Does not touch the graph. */
+async function _prepareMacrosForScene(data) {
+  const entries = Array.isArray(data.macros) ? data.macros : [];
+  const recs = new Map(), blobs = new Map();
+  for (const mid of [...new Set(entries.map(e => e.macroId))]) {
+    recs.set(mid, await db.assets.get(mid));
+    blobs.set(mid, await db.blobs.get(`macro:${mid}`));
+  }
+  const prepared = [];
+  for (const entry of entries) {
+    const rec = recs.get(entry.macroId), blob = blobs.get(entry.macroId);
+    let problem = null;
+    if (!rec || rec.kind !== 'macro') problem = 'the stored frozen part is missing from the library';
+    else if (!blob || !blob.data) problem = 'its stored baked numbers are missing';
+    else {
+      const keys = await _macroKeys(rec);
+      const spec = rec.materializer;
+      if (keys.id !== rec.id) problem = 'the stored frozen part does not match its fingerprint (damaged)';
+      else if (!spec || spec.kind !== 'grid' || blob.data.length !== Math.pow(spec.resolution + 1, 3)) problem = 'its stored baked numbers have the wrong size (damaged)';
+    }
+    prepared.push({ entry, rec, blob, problem });
+  }
+  return prepared;
+}
+
+/** Puts the frozen parts back on their nodes and checks each against the live graph: valid, or stale with the reason. */
+function _attachMacrosToGraph(nodeGraph, prepared, report) {
+  report.macrosRestored = 0; report.macrosValid = 0; report.macrosStale = []; report.macrosUnavailable = [];
+  const ctx = _macroBridge ? _macroBridge.getContext(nodeGraph) : null;
+  for (const { entry, rec, blob, problem } of prepared) {
+    const node = nodeGraph.nodes.get(entry.nodeId);
+    if (!node) { report.macrosUnavailable.push({ nodeId: entry.nodeId, reason: 'the node it belonged to no longer exists' }); continue; }
+    if (problem) { report.macrosUnavailable.push({ nodeId: entry.nodeId, reason: problem }); continue; }
+    try {
+      const macro = Macro.fromRecord(entry.nodeId, rec, entry, blob.data);
+      node._macro = macro;
+      report.macrosRestored++;
+      const st = ctx ? macro.status(ctx) : { status: 'stale', reasons: ['no live graph to check it against'] };
+      node._macroStatus = st;
+      if (st.status === 'valid') report.macrosValid++;
+      else report.macrosStale.push({ nodeId: entry.nodeId, reasons: st.reasons });
+    } catch (e) {
+      report.macrosUnavailable.push({ nodeId: entry.nodeId, reason: e.message });
+    }
+  }
+  if (report.macrosStale.length) logger.warn(`loadScene: ${report.macrosStale.length} frozen part(s) are STALE and answer live until re-baked: ${report.macrosStale.map(s => `node ${s.nodeId} (${s.reasons.join(', ')})`).join('; ')}`);
+  if (report.macrosUnavailable.length) logger.warn(`loadScene: ${report.macrosUnavailable.length} frozen part(s) could not be restored: ${report.macrosUnavailable.map(s => `node ${s.nodeId} (${s.reason})`).join('; ')}`);
+}

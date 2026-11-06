@@ -570,20 +570,15 @@ export function fitArcs(points, options = {}) {
       continue;
     }
     
-    // Calculate start and end angles
-    const start = Math.atan2(A.y-cy, A.x-cx);
-    const end = Math.atan2(C.y-cy, C.x-cx);
-    
-    // Check that B is actually on this arc between A and C
-    const angleB = Math.atan2(B.y-cy, B.x-cx);
-    
-    // Determine if the arc goes clockwise or counterclockwise
-    let isOnArc = false;
-    if (start < end) {
-      isOnArc = (start < angleB && angleB < end);
-    } else {
-      isOnArc = (start < angleB || angleB < end);
-    }
+    // g > 0 means A->B->C turns counter-clockwise, g < 0 clockwise. Arcs are stored as
+    // counter-clockwise sweeps from `start` to `end`, so a clockwise triple swaps the two ends.
+    let start = Math.atan2(A.y - cy, A.x - cx);
+    let end = Math.atan2(C.y - cy, C.x - cx);
+    if (g < 0) { const t = start; start = end; end = t; }
+    const angleB = Math.atan2(B.y - cy, B.x - cx);
+    const TWO_PI = Math.PI * 2;
+    const norm = (a) => ((a % TWO_PI) + TWO_PI) % TWO_PI;
+    const isOnArc = norm(angleB - start) <= norm(end - start);   // B lies on the sweep from start to end
     
     if (isOnArc) {
       arcs.push({ cx, cy, r, start, end });
@@ -692,36 +687,53 @@ export function buildLineSegments(contours, options = {}) {
  * @param {Array<Array<{x:number,y:number}>>} contours
  * @returns {THREE.Mesh} Triangulated mesh
  */
+// True if point p lies inside the closed polygon `loop` (even-odd rule).
+function _pointInLoop(p, loop) {
+  let inside = false;
+  for (let i = 0, j = loop.length - 1; i < loop.length; j = i++) {
+    const a = loop[i], b = loop[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
 export function createContourMesh(contours) {
   logger.info(`Creating contour mesh from ${contours?.length || 0} contours`);
-  
-  // Flatten all contours into a single list of points
-  const allPoints = [];
-  contours.forEach((loop, idx) => {
-    logger.debug(`Contour #${idx}: ${loop.length} points`);
-    allPoints.push(...loop);
+
+  // 1. Each contour is one closed loop; drop the repeated last point.
+  const loops = (contours || []).map((l) => {
+    const pts = l.slice();
+    if (pts.length > 1) {
+      const a = pts[0], b = pts[pts.length - 1];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < 1e-9) pts.pop();
+    }
+    return pts;
+  }).filter((l) => l.length >= 3);
+
+  // 2. How deeply is each loop nested? Even depth = an outer boundary, odd depth = a hole.
+  const depth = loops.map((l, i) => loops.reduce((n, other, k) => n + (k !== i && _pointInLoop(l[0], other) ? 1 : 0), 0));
+
+  // 3. Triangulate every outer boundary together with the holes directly inside it.
+  const positions = [], indices = [];
+  loops.forEach((outer, i) => {
+    if (depth[i] % 2 !== 0) return;
+    const holes = loops.filter((h, k) => depth[k] === depth[i] + 1 && _pointInLoop(h[0], outer));
+    const toV2 = (l) => l.map((p) => new THREE.Vector2(p.x, p.y));
+    const faces = THREE.ShapeUtils.triangulateShape(toV2(outer), holes.map(toV2));
+    const base = positions.length / 3;
+    [...outer, ...holes.flat()].forEach((p) => positions.push(p.x, p.y, 0));
+    faces.forEach((f) => indices.push(base + f[0], base + f[1], base + f[2]));
   });
-  
-  logger.debug(`Total points for triangulation: ${allPoints.length}`);
-  
-  // If we have enough points, triangulate
-  if (allPoints.length >= 3) {
-    logger.debug('Creating Delaunay geometry from contour points');
-    const geometry = createDelaunayGeometry(allPoints);
-    
-    logger.info('Contour mesh created successfully');
-    return new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ 
-      color: 0x3366ff,
-      side: THREE.DoubleSide
-    }));
+
+  if (indices.length === 0) {
+    logger.warn('Contour fill: nothing to fill, creating an empty mesh');
+    return new THREE.Mesh(new THREE.PlaneGeometry(0, 0), new THREE.MeshBasicMaterial());
   }
-  
-  // Fallback for insufficient points
-  logger.warn('Insufficient points for triangulation, creating empty mesh');
-  return new THREE.Mesh(
-    new THREE.PlaneGeometry(0, 0),
-    new THREE.MeshBasicMaterial()
-  );
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  logger.info('Contour mesh created successfully');
+  return new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: 0x3366ff, side: THREE.DoubleSide }));
 }
 
 /**

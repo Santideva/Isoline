@@ -32,6 +32,7 @@ import { buildPeriodicFoldHostNode, buildPeriodicFoldRoot } from '../hseg/period
 import { applyInverseTransform3D, isIdentityTransform } from '../utils/transform3D.js';
 import { buildTilingFoldFn, foldMaskSamplesForTiling } from '../utils/tilingFold.js';
 import { evaluateMaskAt, evaluateMaskDistance, maskHasContent } from '../utils/surfaceMask.js';
+import { getImportedAssetEvaluator } from '../import/ImportGeometry.js';
 import { ComplexShape2D } from '../Geometry/ComplexShape2d.js';
 import { TrianglePrimitive, ArcPrimitive } from '../Primitives/primaryDerivativePrimitives.js';
 import { CirclePrimitive, RegularPolygonPrimitive, PolytopePrimitive } from '../Primitives/regionPrimitives.js';
@@ -89,6 +90,13 @@ export class NodeEvaluator {
     // an already-finished node hits the _cache fast path before this set
     // is ever consulted.
     this._resolving = new Set();
+
+    // Macro integration. macroContext is assigned by SceneManager on the main
+    // evaluator only; throwaway evaluators leave it null and so ignore macros.
+    // _ignoreMacros is set on the private evaluator that Macro itself uses to
+    // build its IR, so a rebake always reads the LIVE graph, never an old bake.
+    this.macroContext = null;
+    this._ignoreMacros = false;
   }
 
   setTime(t) {
@@ -133,6 +141,15 @@ export class NodeEvaluator {
     try {
       const node = this.graph.nodes.get(nodeId);
       if (!node) throw new Error(`Node ${nodeId} not found`);
+
+      // A valid frozen Macro replaces the whole result. It already includes
+      // this node's own transform and mapper, so _applyNodeTransform must NOT
+      // run again. A stale Macro returns null here and we evaluate live.
+      const macroResult = this._tryFrozenMacro(node);
+      if (macroResult) {
+        this._cache.set(nodeId, macroResult);
+        return macroResult;
+      }
 
       let result = this._evaluateNode(node);
       result = this._applyNodeTransform(node, result);
@@ -358,6 +375,18 @@ export class NodeEvaluator {
         const { radius, height } = node.params;
         const prim = new ConePrimitive({ radius, height });
         return { sdf: (pt) => prim.computeSDF(pt) };
+      }
+
+      case 'importedGeometry': {
+        // The mesh lives in the import registry (keyed by canonical content hash); the node stores only the hash.
+        const meshEvaluator = getImportedAssetEvaluator(node.params.assetId);
+        if (!meshEvaluator) {
+          // Asset not loaded (e.g. after a reload: persistence is not built yet). Empty space, flagged for the UI.
+          node._assetMissing = true;
+          return { sdf: () => Infinity };
+        }
+        node._assetMissing = false;
+        return { sdf: (pt) => meshEvaluator.distance(pt) };
       }
 
       case 'plane': {
@@ -1459,6 +1488,21 @@ export class NodeEvaluator {
 
     _pickSDF(result) {
     return result?.sdf || result?.result || null;
+  }
+
+  /**
+   * Returns { result: fn } if this node carries a VALID frozen Macro, else null.
+   * Uses the fast status check (dependency hash only, no IR rebuild), because
+   * this runs on every uncached evaluate. A stale Macro is recorded on
+   * node._macroStatus for the UI and the node is evaluated live.
+   */
+  _tryFrozenMacro(node) {
+    const macro = node._macro;
+    if (!macro || this._ignoreMacros || !this.macroContext) return null;
+    const report = macro.status(this.macroContext, { checkConstruction: false });
+    node._macroStatus = report;
+    if (report.status !== 'valid') return null;
+    return { result: macro.materialization };
   }
   
   /**

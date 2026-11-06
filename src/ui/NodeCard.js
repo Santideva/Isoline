@@ -1118,7 +1118,7 @@ export class NodeCard {
     // display. The full value is accessible on hover. Actual editing is done
     // via the PolygonEditor preview widget, not this control.
     if (paramSpec.type === 'json' || paramSpec.type === 'vertices' ||
-        paramSpec.name === 'vertices') {
+        paramSpec.name === 'vertices' || paramSpec.type === 'string' || paramSpec.name === 'assetId') {
       const display = document.createElement('div');
       display.style.cssText = `
         flex: 1;

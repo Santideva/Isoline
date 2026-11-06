@@ -130,10 +130,7 @@ export class RayMarchRenderer extends WebGLRenderer {
 
     // Dynamic uniforms from GLSLEvaluator (time-varying params)
     uniforms.forEach((v, name) => this._u1f(name, v));
-    vecUniforms.forEach((entry, name) => {
-      if (entry.size === 3) this._u3fv(name, entry.data);
-      else this._u1fv(name, entry.data);
-    });
+    vecUniforms.forEach((entry, name) => this._applyVecEntry(name, entry));
     intUniforms.forEach((v, name) => this._u1i(name, v));
 
     this._drawQuad();

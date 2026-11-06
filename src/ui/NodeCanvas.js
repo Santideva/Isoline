@@ -71,6 +71,7 @@
     'affineTransform', 'tilingNode', 'mobiusNode',
     'symmetryFoldNode', 'symmetryOrbitNode',
     'timeNode', 'oscillatorNode',
+    'importedGeometry',
     // outputNode is intentionally excluded — it is managed automatically
     // by the Render and mode-switch buttons and is never shown as a card.
     ]);
@@ -180,6 +181,7 @@ function _isConvexPolygon(vertices) {
         this._buildDOM();
         this._attachGlobalEvents();
         this._buildControlLegend();
+        window._nodeCanvas = this;   // a hook for the console tests
 
         // "Compiling shader…" toast — fires only around a REAL recompile,
         // and only if that compile takes long enough to matter.
@@ -198,6 +200,326 @@ function _isConvexPolygon(vertices) {
     }
 
     // ── Public ────────────────────────────────────────────────────────────────
+
+    // ── Export window ─────────────────────────────────────────────────────────
+
+    /** Opens the export window. opts: { nodeId } to start with one block selected. Also called by the Freeze toast. */
+    _exportSTLWithUI(opts = {}) { this._openExportDialog(opts); }
+
+    /**
+     * The export window. It checks the scene when it opens (pre-flight), shows the size, label and warnings, runs the export with progress
+     * and Cancel, turns every "needs your decision" answer into buttons, and offers the file and the report. The work itself is done by
+     * sceneManager.exportPreflight / exportRun (src/export/surfaceExtraction.js). Elements carry data-role attributes for the console tests.
+     */
+    _openExportDialog(opts = {}) {
+        if (document.getElementById('nc-export-dialog')) return;
+        const sm = this.sceneManager, graph = this.stateStore.nodeGraph;
+        const S = { pre: null, preKey: null, preSig: null, running: false, cancel: false, closed: false, blobUrl: null, edited: { thinnest: false, region: false } };
+        const sig = () => JSON.stringify(graph.serialize());
+        const round = (x, d = 4) => (Number.isFinite(x) ? Number(x.toPrecision(d)) : x);
+        const fmtN = (x) => Math.round(x).toLocaleString();
+        const fmtDur = (a, b) => {
+            const f = (s) => (s < 90 ? `${Math.max(1, Math.round(s))} s` : `${Math.round(s / 60)} min`);
+            return f(a) === f(b) ? `about ${f(a)}` : `about ${f(a)} to ${f(b)}`;
+        };
+        const css = {
+            label: 'font-size:12px; color:rgba(220,220,230,0.85); margin-bottom:3px;',
+            hint: 'font-size:11px; color:rgba(200,200,215,0.55); line-height:1.4; margin-top:3px;',
+            input: 'background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); border-radius:4px; color:rgba(240,240,245,0.95); font-size:12px; padding:5px 7px; box-sizing:border-box;',
+            btn: 'background:rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.2); border-radius:5px; color:rgba(255,255,255,0.9); font-size:12px; padding:7px 14px; cursor:pointer;',
+        };
+        const mk = (tag, style = '', text = '') => { const e = document.createElement(tag); if (style) e.style.cssText = style; if (text) e.textContent = text; return e; };
+        const note = (text, isError) => mk('div', `font-size:12px; line-height:1.5; margin-top:10px; padding:8px 10px; border-radius:5px; border:1px solid ${isError ? 'rgba(255,120,120,0.5)' : 'rgba(255,255,255,0.15)'}; background:${isError ? 'rgba(255,90,90,0.1)' : 'rgba(255,255,255,0.05)'};`, text);
+        const field = (labelText, control, hintText) => {
+            const w = mk('div', 'margin-bottom:12px;');
+            w.appendChild(mk('div', css.label, labelText));
+            w.appendChild(control);
+            if (hintText) w.appendChild(mk('div', css.hint, hintText));
+            return { w };
+        };
+        const CHIPS = {
+            proven: ['Proven', 'rgba(80,190,120,0.22)', 'rgba(120,230,160,0.7)', 'Every empty region the search skipped was proven empty.'],
+            estimated: ['Estimated', 'rgba(230,180,60,0.2)', 'rgba(255,210,110,0.7)', 'Part of the scene is measured, not proven (a decoration, a frozen part, or a block without a proof yet).'],
+            notGuaranteed: ['Not guaranteed', 'rgba(230,90,90,0.2)', 'rgba(255,140,140,0.7)', 'Some blocks cannot be bounded at all, so nothing is promised about what the search skipped.'],
+        };
+        const chip = (label) => {
+            const c = CHIPS[label] || CHIPS.notGuaranteed;
+            const e = mk('span', `display:inline-block; font-size:12px; padding:3px 10px; border-radius:12px; background:${c[1]}; border:1px solid ${c[2]};`, c[0]);
+            e.title = c[3]; e.dataset.role = 'chip';
+            return e;
+        };
+
+        // ── the window ──
+        const backdrop = mk('div', 'position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:3500; display:flex; align-items:center; justify-content:center; pointer-events:auto;');
+        backdrop.id = 'nc-export-dialog';
+        const box = mk('div', 'width:580px; max-width:94vw; max-height:90vh; overflow-y:auto; background:rgba(18,18,26,0.99); border:1px solid rgba(255,255,255,0.16); border-radius:10px; padding:18px 20px; box-shadow:0 12px 40px rgba(0,0,0,0.6); font-family:var(--font-sans, sans-serif); color:rgba(235,235,242,0.95);');
+        backdrop.appendChild(box);
+        const statusEl = mk('div', 'display:none;'); statusEl.dataset.role = 'status'; statusEl.dataset.state = 'checking'; box.appendChild(statusEl);
+        const setState = (s) => { statusEl.dataset.state = s; };
+
+        const head = mk('div', 'display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;');
+        head.appendChild(mk('span', 'font-size:15px; font-weight:600;', 'Export STL'));
+        const closeBtn = mk('button', 'background:none; border:none; color:rgba(255,255,255,0.5); font-size:15px; cursor:pointer;', '✕');
+        closeBtn.dataset.role = 'close';
+        head.appendChild(closeBtn); box.appendChild(head);
+
+        // what to export
+        const whatSel = mk('select', css.input + 'width:100%;'); whatSel.dataset.role = 'what';
+        const addOpt = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; o.style.backgroundColor = '#1c1c22'; o.style.color = 'rgba(220,220,230,0.95)'; whatSel.appendChild(o); };
+        addOpt('', 'The whole scene (everything that feeds the Output node)');
+        sm.listExportableBlocks().forEach(b => addOpt(String(b.id), `Just block #${b.id}: ${b.type}`));
+        whatSel.value = opts.nodeId !== undefined && opts.nodeId !== null ? String(opts.nodeId) : '';
+        box.appendChild(field('What to export', whatSel, "Exporting one block includes everything that feeds it and keeps its place in the scene (the Output node's move and turn still apply).").w);
+
+        // the thinnest feature
+        const thinInput = mk('input', css.input + 'width:150px;'); thinInput.type = 'number'; thinInput.step = 'any'; thinInput.min = '0'; thinInput.dataset.role = 'thinnest';
+        const basisNote = mk('div', css.hint, '');
+        const f2 = field('Thinnest feature to keep', thinInput, 'Anything at least this thick in every direction is in the file. Thinner details may be smoothed away or missed, and the report names the places it finds. The grid cell is half of this. Smaller means a bigger file and a longer export.');
+        f2.w.appendChild(basisNote); box.appendChild(f2.w);
+
+        // the region
+        const regMin = mk('input', css.input + 'width:90px;'), regMax = mk('input', css.input + 'width:90px;');
+        [regMin, regMax].forEach(e => { e.type = 'number'; e.step = 'any'; });
+        regMin.dataset.role = 'region-min'; regMax.dataset.role = 'region-max';
+        const regRow = mk('div', 'display:flex; align-items:center; gap:8px; font-size:12px;');
+        regRow.append('from', regMin, 'to', regMax, 'on every axis');
+        box.appendChild(field('Region to export', regRow, "Only what lies inside this box is exported. By default it is the Output node's bounds. A shape that is cut off at the edge asks for your confirmation.").w);
+
+        // the time (shown only for scenes that change with time)
+        const timeInput = mk('input', css.input + 'width:110px;'); timeInput.type = 'number'; timeInput.step = 'any'; timeInput.dataset.role = 'time';
+        const nowBtn = mk('button', css.btn + 'padding:5px 10px; margin-left:8px;', 'Use the live time');
+        const timeRowInner = mk('div', 'display:flex; align-items:center;'); timeRowInner.append(timeInput, nowBtn);
+        const timeW = field('Time (seconds)', timeRowInner, 'This scene changes with time. The file is the state at exactly this moment, and the report names it.').w;
+        timeW.style.display = 'none'; timeW.dataset.role = 'time-row'; box.appendChild(timeW);
+
+        // strict mode and the cap
+        const strictBox = document.createElement('input'); strictBox.type = 'checkbox'; strictBox.dataset.role = 'strict';
+        const strictLabel = mk('label', 'font-size:12px; display:flex; align-items:center; gap:6px;');
+        strictLabel.append(strictBox, 'Strict: refuse unless everything is proven and no thin feature is missing');
+        const capSel = mk('select', css.input); capSel.dataset.role = 'cap';
+        [[5000000, '5 million triangles'], [10000000, '10 million triangles']].forEach(([v, t]) => { const o = document.createElement('option'); o.value = String(v); o.textContent = t; o.style.backgroundColor = '#1c1c22'; capSel.appendChild(o); });
+        const capRow = mk('div', 'display:flex; align-items:center; gap:8px; font-size:12px; margin-top:8px;'); capRow.append('Largest file allowed:', capSel);
+        const frameSel = mk('select', css.input); frameSel.dataset.role = 'frame';
+        [['zup', 'Z up (the usual convention for STL files)'], ['isoline', "Isoline's own frame (Y is up)"]].forEach(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; o.style.backgroundColor = '#1c1c22'; frameSel.appendChild(o); });
+        frameSel.value = this._lastExportFrame || 'zup';
+        frameSel.addEventListener('change', () => { this._lastExportFrame = frameSel.value; });
+        const frameRow = mk('div', 'display:flex; align-items:center; gap:8px; font-size:12px; margin-top:8px;'); frameRow.append('File orientation:', frameSel);
+        const frameHint = mk('div', css.hint, "Z up is what 3D-printing software, Blender and most CAD tools expect. Isoline's own frame has Y up (as in Maya, Unity and Houdini). The model is turned a quarter turn about X; nothing else changes.");
+        const opt = mk('div', 'margin-bottom:12px;'); opt.append(strictLabel, capRow, frameRow, frameHint); box.appendChild(opt);
+
+        // buttons, notes and the result areas
+        const stale = mk('div', css.hint + 'display:none; margin:0 0 8px 0;', 'You changed a setting. "Update the estimate" refreshes the numbers below; Export checks again by itself.');
+        box.appendChild(stale);
+        const btnRow = mk('div', 'display:flex; gap:8px; align-items:center;');
+        const updateBtn = mk('button', css.btn, 'Update the estimate'); updateBtn.dataset.role = 'update';
+        const exportBtn = mk('button', css.btn + 'background:rgba(90,150,255,0.28); border-color:rgba(130,180,255,0.65);', 'Export'); exportBtn.dataset.role = 'export';
+        const cancelBtn = mk('button', css.btn + 'display:none;', 'Cancel'); cancelBtn.dataset.role = 'cancel';
+        btnRow.append(updateBtn, exportBtn, cancelBtn); box.appendChild(btnRow);
+        const preBox = mk('div'), runBox = mk('div'), resultBox = mk('div');
+        box.append(preBox, runBox, resultBox);
+
+        // ── options as the user has set them ──
+        const readOpts = () => {
+            const o = {};
+            if (whatSel.value !== '') o.nodeId = Number(whatSel.value);
+            if (S.edited.thinnest) { const v = parseFloat(thinInput.value); if (v > 0) o.thinnest = v; }
+            if (S.edited.region) { const a = parseFloat(regMin.value), b = parseFloat(regMax.value); if (Number.isFinite(a) && Number.isFinite(b) && b > a) o.region = { min: [a, a, a], max: [b, b, b] }; }
+            if (timeW.style.display !== 'none') { const t = parseFloat(timeInput.value); if (Number.isFinite(t)) o.time = t; }
+            o.strict = strictBox.checked;
+            o.triangleCap = Number(capSel.value);
+            o.frame = frameSel.value;
+            return o;
+        };
+        const keyOf = (x) => JSON.stringify({ n: x.nodeId ?? null, t: x.thinnest ?? null, r: x.region ?? null, tm: x.time ?? null, c: x.triangleCap });
+        const markStale = () => { stale.style.display = ''; };
+        thinInput.addEventListener('input', () => { S.edited.thinnest = true; markStale(); });
+        [regMin, regMax].forEach(e => e.addEventListener('input', () => { S.edited.region = true; markStale(); }));
+        timeInput.addEventListener('input', markStale);
+        [whatSel, capSel].forEach(e => e.addEventListener('change', markStale));
+        nowBtn.addEventListener('click', () => { timeInput.value = round(sm._exportTime(), 5); markStale(); });
+
+        const setBusy = (b) => {
+            S.running = b;
+            updateBtn.disabled = b; exportBtn.disabled = b;
+            updateBtn.style.opacity = exportBtn.style.opacity = b ? '0.5' : '1';
+            cancelBtn.style.display = b ? '' : 'none';
+            if (b) cancelBtn.textContent = 'Cancel';
+        };
+        cancelBtn.addEventListener('click', () => { S.cancel = true; cancelBtn.textContent = 'Cancelling…'; });
+
+        const onKey = (e) => { if (e.key === 'Escape') { e.stopImmediatePropagation(); closeDialog(); } };
+        const closeDialog = () => {
+            S.closed = true; S.cancel = true;
+            document.removeEventListener('keydown', onKey, true);
+            if (S.blobUrl) URL.revokeObjectURL(S.blobUrl);
+            backdrop.remove();
+        };
+        closeBtn.addEventListener('click', closeDialog);
+
+        // ── what the pre-flight found ──
+        const showPre = (pre) => {
+            clear(preBox);
+            const est = pre.estimate, lines = [];
+            preBox.appendChild(mk('div', 'margin-top:14px;')).appendChild(chip(pre.label));
+            lines.push(`Detail: the thinnest feature kept is ${round(pre.thinnest)} (${pre.thinnestBasis}). The grid cell is ${round(pre.thinnest / 2)}.`);
+            if (est.ok) lines.push(`Size: about ${fmtN(est.triangles)} triangles (up to ${fmtN(est.trianglesHigh)}), ${fmtDur(est.seconds, est.secondsHigh)}${pre.memory.neededMB ? `, about ${fmtN(pre.memory.neededMB)} MB of memory` : ''}. Cap: ${fmtN(pre.triangleCap)} triangles.`);
+            else lines.push(`Size: could not be estimated (${est.reason}).`);
+            lines.push(`Region: ${round(pre.region.min[0])} to ${round(pre.region.max[0])} on every axis.`);
+            if (pre.contact.touching) lines.push(pre.contact.infiniteOnly
+                ? "The scene consists of infinite shapes: they are cut at the region's edge and closed with flat faces."
+                : `The scene reaches the region's edge (${pre.contact.faces.join(', ') || 'a face'}): you will be asked before it is cut off.`);
+            if (pre.timeDependent.length) lines.push(`This scene changes with time: the file will be the state at time ${round(pre.time, 5)} (blocks that change: ${pre.timeDependent.map(x => '#' + x.id + ' ' + x.type).join(', ')}).`);
+            lines.forEach(t => preBox.appendChild(mk('div', 'font-size:12px; line-height:1.5; margin-top:6px; color:rgba(225,225,235,0.9);', t)));
+            if (pre.notes.length) {
+                const d = mk('details', 'margin-top:8px; font-size:12px;');
+                d.appendChild(mk('summary', 'cursor:pointer; opacity:0.75;', `Notes about this scene (${pre.notes.length})`));
+                pre.notes.slice(0, 12).forEach(t => d.appendChild(mk('div', 'margin-top:4px; opacity:0.85;', '• ' + t)));
+                preBox.appendChild(d);
+            }
+        };
+        function clear(...els) { els.forEach(e => e.replaceChildren()); }
+
+        const runPreflight = async () => {
+            if (S.running) return;
+            const o = readOpts();
+            setBusy(true); S.cancel = false; setState('checking'); stale.style.display = 'none';
+            clear(preBox, runBox, resultBox);
+            preBox.appendChild(mk('div', 'font-size:12px; margin-top:12px; color:rgba(220,220,230,0.8);', 'Checking the scene… (a large model can take up to a minute)'));
+            const sg = sig();
+            let pre;
+            try { pre = await sm.exportPreflight({ ...o, shouldCancel: () => S.cancel }); } catch (e) { pre = { ok: false, error: e.message }; }
+            setBusy(false);
+            if (S.closed) return;
+            clear(preBox);
+            if (!pre.ok) {
+                S.pre = null;
+                if (pre.cancelled) { setState('cancelled'); preBox.appendChild(note('Cancelled.')); }
+                else { setState('error'); preBox.appendChild(note(pre.error, true)); }
+                return;
+            }
+            S.pre = pre; S.preSig = sg;
+            if (!S.edited.thinnest) thinInput.value = round(pre.thinnest);
+            basisNote.textContent = S.edited.thinnest ? 'Chosen by you.' : `Default: ${pre.thinnestBasis}.`;
+            if (!S.edited.region && pre.region) { regMin.value = round(pre.region.min[0]); regMax.value = round(pre.region.max[0]); }
+            if (pre.timeDependent.length) { timeW.style.display = ''; if (!timeInput.value) timeInput.value = round(pre.time, 5); } else timeW.style.display = 'none';
+            S.preKey = keyOf(readOpts());
+            showPre(pre); setState('ready');
+        };
+
+        // ── progress, decisions and the result ──
+        let progText = null, barFill = null;
+        const startProgress = (text) => {
+            clear(runBox, resultBox);
+            const wrap = mk('div', 'margin-top:14px;');
+            progText = mk('div', 'font-size:12px; margin-bottom:6px;', text);
+            const bar = mk('div', 'height:8px; border-radius:4px; background:rgba(255,255,255,0.1); overflow:hidden;');
+            barFill = mk('div', 'height:100%; width:0%; background:rgba(100,170,255,0.8); transition:width 0.15s;');
+            bar.appendChild(barFill); wrap.append(progText, bar); runBox.appendChild(wrap);
+        };
+        const showProgress = (p) => {
+            if (S.closed || !progText) return;
+            const pct = Math.round(100 * (p.fraction ?? 0));
+            progText.textContent = `${p.stage === 'search' ? 'Searching for the surface' : 'Building the mesh'}… ${pct}%${p.triangles ? ` (${fmtN(p.triangles)} triangles so far)` : ''}`;
+            barFill.style.width = pct + '%';
+        };
+        const decisionButton = (role, text, fn) => { const b = mk('button', css.btn + 'margin:8px 8px 0 0;', text); b.dataset.role = role; b.addEventListener('click', fn); return b; };
+
+        const showDecision = (res) => {
+            clear(runBox, resultBox); setState('decision');
+            const n = res.needs, pf = res.preflight || {};
+            const wrap = mk('div', 'margin-top:14px; padding:10px 12px; border:1px solid rgba(255,190,90,0.5); background:rgba(255,170,60,0.08); border-radius:6px;');
+            wrap.appendChild(mk('div', 'font-size:12px; line-height:1.5;', n.message));
+            if (n.kind === 'regionEdge') {
+                wrap.appendChild(decisionButton('decision-enlarge', 'Enlarge the region by a quarter and check again', () => {
+                    const a = pf.region.min[0], b = pf.region.max[0], s = b - a;
+                    regMin.value = round(a - 0.25 * s); regMax.value = round(b + 0.25 * s); S.edited.region = true; runPreflight();
+                }));
+                wrap.appendChild(decisionButton('decision-cut', 'Export it cut off at the edge', () => runExport({ acknowledgeRegionEdge: true })));
+            } else if (n.kind === 'tooBig') {
+                wrap.appendChild(decisionButton('decision-suggested', `Use a thinnest feature of ${round(n.suggestedThinnest)}`, () => { thinInput.value = round(n.suggestedThinnest); S.edited.thinnest = true; runPreflight(); }));
+                if (Number(capSel.value) < 10000000) wrap.appendChild(decisionButton('decision-cap', 'Raise the cap to 10 million triangles', () => { capSel.value = '10000000'; runPreflight(); }));
+            } else if (n.kind === 'memory') {
+                const s = round((pf.thinnest || 0.01) * Math.sqrt(n.memory.neededMB / n.memory.allowedMB) * 1.15);
+                wrap.appendChild(decisionButton('decision-suggested', `Use a thinnest feature of ${s}`, () => { thinInput.value = s; S.edited.thinnest = true; runPreflight(); }));
+            } else if (n.kind === 'strict') {
+                wrap.appendChild(decisionButton('decision-strict-off', 'Export without strict mode', () => { strictBox.checked = false; runExport(); }));
+            }
+            runBox.appendChild(wrap);
+        };
+
+        const fileName = (rep, o) => `isoline-${rep.provenance.construction.fingerprint.slice(0, 8)}${o.nodeId !== undefined ? '-block' + o.nodeId : ''}${rep.timeDependent.length ? '-t' + rep.time.toFixed(2) : ''}${rep.settings.frame === 'zup' ? '-zup' : ''}.stl`;
+        const triggerDownload = (buf, name) => {
+            if (S.blobUrl) URL.revokeObjectURL(S.blobUrl);
+            S.blobUrl = URL.createObjectURL(new Blob([buf], { type: 'model/stl' }));
+            const a = document.createElement('a'); a.href = S.blobUrl; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        };
+
+        const showResult = (res, o) => {
+            clear(runBox, resultBox);
+            if (res.status === 'cancelled') { setState('cancelled'); runBox.appendChild(note('Cancelled. Nothing was exported.')); return; }
+            if (res.status === 'needsDecision') { showDecision(res); return; }
+            if (!res.report) { setState('failed'); runBox.appendChild(note(res.reason || 'The export did not complete.', true)); return; }
+            const rep = res.report;
+            setState(res.ok ? 'done' : 'failed');
+            const wrap = mk('div', 'margin-top:14px;');
+            const sum = mk('div', 'font-size:13px; font-weight:600; margin-bottom:6px;', rep.summary); sum.dataset.role = 'summary';
+            wrap.append(sum, chip(rep.label));
+            if (rep.warnings.length) {
+                const ul = mk('ul', 'margin:10px 0 0 18px; padding:0; font-size:12px; line-height:1.5; color:rgba(255,215,150,0.95);');
+                rep.warnings.forEach(w => ul.appendChild(mk('li', '', w)));
+                wrap.appendChild(ul);
+            }
+            const det = mk('details', 'margin-top:10px; font-size:12px;');
+            det.appendChild(mk('summary', 'cursor:pointer; opacity:0.8;', `Checks (${rep.checks.filter(c => c.pass).length} of ${rep.checks.length} passed)`));
+            rep.checks.forEach(c => det.appendChild(mk('div', `margin-top:4px; color:${c.pass ? 'rgba(150,230,170,0.95)' : 'rgba(255,150,150,0.95)'};`, `${c.pass ? '✓' : '✗'} ${c.name}${c.detail ? ' — ' + c.detail : ''}`)));
+            wrap.appendChild(det);
+            const tm = rep.timings;
+            wrap.appendChild(mk('div', css.hint + 'margin-top:8px;', `Time taken: ${Math.round(tm.totalMs / 1000)} s (check ${Math.round(tm.preflightMs / 1000)} s, search ${Math.round(tm.searchMs / 1000)} s, thin-feature check ${Math.round((tm.thinFeatureCheckMs || 0) / 1000)} s, mesh ${Math.round(tm.buildMs / 1000)} s). Fingerprint ${rep.provenance.construction.fingerprint.slice(0, 8)}.`));
+            wrap.appendChild(mk('div', css.hint, `What this file promises: anything at least ${round(rep.settings.thinnestFeature)} thick in every direction is in it. Thinner details may be smoothed away or missing; the warnings above name the places that were found.`));
+            const actions = mk('div', 'margin-top:12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;');
+            if (res.stl) {
+                if (S.blobUrl) URL.revokeObjectURL(S.blobUrl);
+                S.blobUrl = URL.createObjectURL(new Blob([res.stl], { type: 'model/stl' }));
+                const a = mk('a', css.btn + 'display:inline-block; text-decoration:none; background:rgba(80,180,110,0.25); border-color:rgba(120,220,150,0.6);', `Download STL (${(res.stl.byteLength / 1048576).toFixed(1)} MB)`);
+                a.href = S.blobUrl; a.download = fileName(rep, o); a.dataset.role = 'download';
+                actions.appendChild(a);
+            } else if (res.buildFile) {
+                const f = mk('button', css.btn + 'border-color:rgba(255,130,130,0.6); background:rgba(255,90,90,0.15);', 'Download anyway (the checks failed: do not trust this file)');
+                f.dataset.role = 'download-forced';
+                f.addEventListener('click', () => triggerDownload(res.buildFile(), fileName(rep, o).replace(/\.stl$/, '-UNCHECKED.stl')));
+                actions.appendChild(f);
+            }
+            const copy = mk('button', css.btn, 'Copy the report'); copy.dataset.role = 'copy-report';
+            copy.addEventListener('click', async () => {
+                try { await navigator.clipboard.writeText(JSON.stringify(rep, null, 2)); copy.textContent = 'Copied'; } catch (e) { copy.textContent = 'Could not copy'; }
+                setTimeout(() => { copy.textContent = 'Copy the report'; }, 1500);
+            });
+            actions.appendChild(copy);
+            wrap.appendChild(actions);
+            resultBox.appendChild(wrap);
+        };
+
+        const runExport = async (extra = {}) => {
+            if (S.running) return;
+            const o = readOpts();
+            const reusable = S.pre && S.preKey === keyOf(o) && S.preSig === sig();
+            setBusy(true); S.cancel = false; setState('running'); stale.style.display = 'none';
+            startProgress(reusable ? 'Starting…' : 'Checking the scene…');
+            let res;
+            try {
+                res = await sm.exportRun({ ...o, ...extra, ...(reusable ? { preflight: S.pre } : {}), onProgress: showProgress, shouldCancel: () => S.cancel });
+            } catch (e) { res = { ok: false, status: 'failed', reason: e.message }; }
+            setBusy(false);
+            if (S.closed) return;
+            showResult(res, o);
+        };
+
+        updateBtn.addEventListener('click', runPreflight);
+        exportBtn.addEventListener('click', () => runExport());
+        document.body.appendChild(backdrop);
+        document.addEventListener('keydown', onKey, true);
+        runPreflight();
+    }
 
     /** Programmatically open the canvas (e.g. from a menu button). */
     open() { this._doOpen(); }
@@ -3861,6 +4183,7 @@ function _isConvexPolygon(vertices) {
         'circle','regularPolygon','triangle','arc','polytope','lineSegment',
         'sphere','box','cylinder','capsule','torus','cone','plane'
       ]);
+      GEOM_TYPES.add('importedGeometry');
       const LINEAR_XFORM = new Set([
         'noiseDisplaceNode','twistNode','bendNode',
         'repeatNode','tilingNode','symmetryFoldNode','symmetryOrbitNode','mobiusNode',
@@ -5353,7 +5676,7 @@ function _isConvexPolygon(vertices) {
         ]);
         let found = false;
         this.stateStore.nodeGraph.nodes.forEach(n => {
-            if (GEOM_TYPES.has(n.type)) found = true;
+            if (GEOM_TYPES.has(n.type) || n.type === 'importedGeometry') found = true;
         });
         return found;
     }
@@ -5420,6 +5743,7 @@ function _isConvexPolygon(vertices) {
             'lineSegment', 'triangle', 'arc', 'circle', 'regularPolygon', 'polytope',
             'sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane',
         ]);
+        GEOM_TYPES.add('importedGeometry');   // an imported mesh is a shape: it is connected to Output like a primitive
         const TRANSFORM_TYPES = new Set([
             'extrudeNode', 'revolveNode', 'noiseDisplaceNode', 'twistNode', 'bendNode',
             'repeatNode', 'tilingNode', 'mobiusNode', 'symmetryFoldNode',
@@ -6554,11 +6878,23 @@ function _isConvexPolygon(vertices) {
         panel.appendChild(_row(
             '🖨', 'Export STL  (3D Print)',
             stlAvail
-                ? 'Download a binary STL mesh for 3D printing. Compatible with Cura, PrusaSlicer, Bambu Studio, and Chitubox.'
+                ? 'Opens the export window: checks the scene, shows the size it will have, and writes a binary STL for Cura, PrusaSlicer, Bambu Studio or Chitubox.'
                 : 'Add a 3D primitive (sphere, box, cylinder…) or use Extrude/Revolve to enable STL export.',
             () => this._exportSTLWithUI(),
             stlAvail
         ));
+
+        // ── Export just the selected block ─────────────────────────────────────
+        const _selId = [...this._selectedIds].pop();
+        const _selNode = _selId !== undefined ? this.stateStore.nodeGraph.nodes.get(_selId) : null;
+        if (_selNode && _selNode.type !== 'outputNode' && !/Mapper$/.test(_selNode.type) && _selNode.type !== 'timeNode' && _selNode.type !== 'oscillatorNode') {
+            panel.appendChild(_row(
+                '🖨', `Export just the selected block (#${_selNode.id} ${_selNode.type})`,
+                'Exports only this block and everything feeding it, in its place in the scene.',
+                () => this._exportSTLWithUI({ nodeId: _selNode.id }),
+                stlAvail
+            ));
+        }
 
         // ── SVG — V2 note ─────────────────────────────────────────────────────
         panel.appendChild(_row(
@@ -6942,7 +7278,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
      * The user is also reminded that 3D printing requires a manifold (watertight)
      * mesh. SDF zero-crossings produce manifold meshes for well-formed SDFs.
      */
-    _exportSTLWithUI() {
+    _exportSTLWithUIOld() {
         // Ask the user to pick a resolution
         // A native prompt is used here because it is universally understood
         // and requires no additional DOM construction.

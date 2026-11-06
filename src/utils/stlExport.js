@@ -85,3 +85,47 @@ export function downloadSTL(buffer, filename) {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
 }
+
+/**
+ * Encode an indexed mesh (typed arrays) as binary STL. Much lighter than trianglesToSTL for big meshes: it never builds
+ * one object per triangle. Coordinates are stored as 32-bit numbers, as the STL format requires.
+ *
+ * @param {{positions: Float64Array, indices: Uint32Array}} mesh
+ * @param {object} [options]  { header: text for the 80-byte header (ASCII, cut to 80 characters),
+ *                              transform: (x, y, z) => [x, y, z] applied to every vertex }
+ * @returns {ArrayBuffer}
+ */
+export function meshToSTL(mesh, options = {}) {
+    const { positions, indices } = mesh;
+    const T = indices.length / 3;
+    const buffer = new ArrayBuffer(84 + 50 * T);
+    const view = new DataView(buffer);
+
+    let header = String(options.header ?? 'Isoline STL export').replace(/[^\x20-\x7e]/g, '?');
+    if (/^solid/i.test(header)) header = 'Isoline ' + header;     // a header starting with "solid" makes some readers think the file is ASCII
+    header = header.slice(0, 80);
+    for (let i = 0; i < 80; i++) view.setUint8(i, i < header.length ? header.charCodeAt(i) : 0);
+    view.setUint32(80, T, true);
+
+    const tf = options.transform || null;
+    const P = new Float64Array(9);
+    let off = 84;
+    for (let t = 0; t < T; t++) {
+        for (let m = 0; m < 3; m++) {
+            const v = indices[3 * t + m] * 3;
+            let x = positions[v], y = positions[v + 1], z = positions[v + 2];
+            if (tf) { const r = tf(x, y, z); x = r[0]; y = r[1]; z = r[2]; }
+            P[3 * m] = x; P[3 * m + 1] = y; P[3 * m + 2] = z;
+        }
+        const ux = P[3] - P[0], uy = P[4] - P[1], uz = P[5] - P[2];
+        const vx = P[6] - P[0], vy = P[7] - P[1], vz = P[8] - P[2];
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 0) { nx /= len; ny /= len; nz /= len; }
+        view.setFloat32(off, nx, true); view.setFloat32(off + 4, ny, true); view.setFloat32(off + 8, nz, true);
+        for (let k = 0; k < 9; k++) view.setFloat32(off + 12 + 4 * k, P[k], true);
+        view.setUint16(off + 48, 0, true);
+        off += 50;
+    }
+    return buffer;
+}

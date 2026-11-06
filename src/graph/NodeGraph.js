@@ -319,6 +319,7 @@ export class NodeGraph {
     this.nodes.clear();
     this.edges.clear();
     this._incomingEdge.clear();
+    this._incomingEdges.clear();
     this._outgoingEdges.clear();
 
     // Keep _listeners intact on purpose.

@@ -130,6 +130,10 @@ export function buildStrokeReliefGeometryNode(hostSDF, mask, params, sourceDescr
   const root = createGeometryNode({
     geometry: hostAdapter,
     children: [{ node: reliefCombineNode, region: strokeReliefRegion }],
+    // Tagged like every other construction root (see buildGuestProjectionGeometryNode).
+    // Without this the root normalizes to 'opaque', which gives a session-only
+    // fingerprint that changes on every rebuild. Evaluation is unaffected.
+    semantic: { geometry: { kind: 'numericSDF', parameters: {} } },
   });
 
   const evaluatorFn = (point, callStack = [], time = 0) => {

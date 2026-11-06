@@ -325,6 +325,24 @@ export const NODE_TYPES = {
     ],
   },
 
+  importedGeometry: {
+    type: 'importedGeometry',
+    category: 'geometry',
+    label: 'Imported Mesh',
+    hint: 'A mesh imported from a file (STL), evaluated as an exact signed distance field. Create it with the importer ' +
+          '(window._isolineImport.importSTLAsNode) rather than adding it by hand: the node only stores a fingerprint of ' +
+          'the mesh, and the mesh itself is held by the importer. Use the Transform section to move, rotate or scale it.',
+    timeVarying: false,
+    ports: [
+      { name: 'sdf', type: PortType.SDF, dir: PortDirection.OUT, required: false, default: null },
+    ],
+    params: [
+      { name: 'assetId', type: 'string', default: '', advanced: true,
+        hint: 'Fingerprint of the imported mesh content (set by the importer; do not edit). If the mesh is not loaded ' +
+              '(for example after reloading the page, until persistence is built), this node renders as empty space.' },
+    ],
+  },
+
   // ── Blend ─────────────────────────────────────────────────────────────────
 
   rUnion: {

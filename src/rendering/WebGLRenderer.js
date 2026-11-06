@@ -166,6 +166,7 @@ export class WebGLRenderer {
     if (!gl) return;
     if (this._program) gl.deleteProgram(this._program);
     if (this._quad)    gl.deleteBuffer(this._quad);
+    if (this._textures) { this._textures.forEach(rec => { if (rec.tex) gl.deleteTexture(rec.tex); }); this._textures.clear(); }
     if (this._canvas && this._canvas.parentElement) {
       this._canvas.parentElement.removeChild(this._canvas);
     }
@@ -201,6 +202,7 @@ export class WebGLRenderer {
   /** Draw the full-screen quad. Call at the end of render(). */
   _drawQuad() {
     const gl     = this._gl;
+    this._bindTextures();
     const posLoc = gl.getAttribLocation(this._program, 'aPosition');
     gl.bindBuffer(gl.ARRAY_BUFFER, this._quad);
     gl.enableVertexAttribArray(posLoc);
@@ -260,6 +262,98 @@ export class WebGLRenderer {
   _u1i(name, v) {
     const loc = this._getUniformLoc(name);
     if (loc !== null) this._gl.uniform1i(loc, v);
+  }
+
+  // ── Textures (sampler uniforms) ───────────────────────────────────────────
+  // A texture travels in the same map as the array uniforms: { size: 'texture', data: Uint8Array (RGBA8), width, height }.
+  // It is uploaded only when `data` (by identity) or the size changes, keeps a stable texture unit, and is re-bound on
+  // EVERY draw, so a render call with an empty map (resize does this) still draws correctly.
+  _applyVecEntry(name, entry) {
+    if (entry.size === 'texture') this._ensureTexture(name, entry);
+    else if (entry.size === 3) this._u3fv(name, entry.data);
+    else this._u1fv(name, entry.data);
+  }
+
+  _ensureTexture(name, entry) {
+    const gl = this._gl;
+    if (!this._textures) this._textures = new Map();
+    let rec = this._textures.get(name);
+    if (!rec) {
+      const used = new Set([...this._textures.values()].map(r => r.unit));
+      let unit = 0;
+      while (used.has(unit)) unit++;
+      rec = { tex: null, unit, data: null, width: 0, height: 0, failed: false };
+      this._textures.set(name, rec);
+    }
+    if (rec.data === entry.data && rec.width === entry.width && rec.height === entry.height) return;
+    const maxUnits = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS), maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    rec.data = entry.data; rec.width = entry.width; rec.height = entry.height;   // remembered either way, so a failure is not retried every frame
+    if (rec.unit >= maxUnits || entry.width > maxSize || entry.height > maxSize) {
+      rec.failed = true;
+      console.error(`${this.constructor.name}: cannot use texture "${name}" (${entry.width}x${entry.height}, unit ${rec.unit}); ` +
+        `this GPU allows ${maxSize}x${maxSize} textures and ${maxUnits} texture units.`);
+      return;
+    }
+    rec.failed = false;
+    if (!rec.tex) rec.tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + rec.unit);
+    gl.bindTexture(gl.TEXTURE_2D, rec.tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, entry.width, entry.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, entry.data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+
+    /**
+   * Frees textures the CURRENT program does not use (runs once per program, so a removed mesh's texture is released as
+   * soon as the shader without it is compiled and drawn). Asks the GL driver which samplers are active.
+   */
+  _pruneTextures() {
+    if (!this._textures || this._textures.size === 0 || !this._program || this._texturePrunedFor === this._program) return;
+    const gl = this._gl, program = this._program, active = new Set();
+    const n = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const info = gl.getActiveUniform(program, i);
+      if (info && info.type === gl.SAMPLER_2D) active.add(info.name);
+    }
+    this._textures.forEach((rec, name) => {
+      if (!active.has(name)) { if (rec.tex) gl.deleteTexture(rec.tex); this._textures.delete(name); }
+    });
+    this._texturePrunedFor = program;
+  }
+
+  /** Frees every texture (called when the scene has nothing left to draw). */
+  releaseAllTextures() {
+    if (!this._textures) return;
+    this._textures.forEach((rec) => { if (rec.tex) this._gl.deleteTexture(rec.tex); });
+    this._textures.clear();
+  }
+
+  _bindTextures() {
+    if (!this._textures || this._textures.size === 0) return;
+    this._pruneTextures();
+    if (this._textures.size === 0) return;
+    const gl = this._gl;
+    this._textures.forEach((rec, name) => {
+      if (rec.failed || !rec.tex) return;
+      gl.activeTexture(gl.TEXTURE0 + rec.unit);
+      gl.bindTexture(gl.TEXTURE_2D, rec.tex);
+      const loc = this._getUniformLoc(name);
+      if (loc !== null) gl.uniform1i(loc, rec.unit);
+    });
+  }
+
+  /** Free one texture explicitly (textures otherwise stay until dispose()). */
+  releaseTexture(name) {
+    const rec = this._textures && this._textures.get(name);
+    if (!rec) return;
+    if (rec.tex) this._gl.deleteTexture(rec.tex);
+    this._textures.delete(name);
   }
 
   // ── Private — initialisation ──────────────────────────────────────────────

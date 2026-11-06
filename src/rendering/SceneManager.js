@@ -26,6 +26,15 @@ import { OrbitGenerators, sphericalToDir } from "./orbitGenerators.js";
 import { buildSurfaceGraph, dijkstraGeodesic, curvatureFlood, bakeGeodesicSamples, bakeCurvatureFloodSamples } from "../utils/surfaceGraph.js";
 import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, createEmptyMask, maskHasContent, computeMaskDomeRadius, computeAdaptiveMaskCap, computeTotalArcLength, arcLengthOfPoints } from "../utils/surfaceMask.js";
 import { analyzeMeshTopology } from "../utils/topology.js";
+import { createMacroContext } from "../hseg/macroContext.js";
+import { Macro, gridMaterializer } from "../hseg/Macro.js";
+import { setMacroBridge } from "../persistence.js";
+import * as surfaceExtraction from "../export/surfaceExtraction.js";
+import {
+  importSTLAsNode, listImportedAssets, removeImportedAsset, runSelfIntersectionCheck,
+  bakeAssetVolume, getImportedAssetVolume, onAssetVolumeEvent, setVolumeLimitsProvider, setVolumeDefaults,
+  getImportedAsset, collectUnusedAssets, assetMemoryReport, verifyImportedAsset,
+} from "../import/ImportGeometry.js";
 
 export class SceneManager {
   constructor(mountElement) {
@@ -93,6 +102,59 @@ export class SceneManager {
 
     // ── Node graph evaluator ───────────────────────────────────────────────
     this.evaluator = new NodeEvaluator(stateStore.nodeGraph);
+
+    // ── Macro (materialization boundary over HSEG) ─────────────────────────
+    // ONE context per session. Its factory hands Macro a fresh PRIVATE
+    // evaluator each time, with macros ignored, so identity and rebakes are
+    // computed from the live graph and never from live caches or old bakes.
+    this.macroContext = createMacroContext(stateStore.nodeGraph, () => {
+      const ev = new NodeEvaluator(stateStore.nodeGraph);
+      ev._ignoreMacros = true;
+      return ev;
+    });
+    this.evaluator.macroContext = this.macroContext;
+    // Lets Save/Load check a restored frozen part against THIS graph's live state.
+    setMacroBridge({ getContext: (g) => (g === stateStore.nodeGraph ? this.macroContext : null) });
+
+        // ── Import hook ─────────────────────────────────────────────────────────
+    // Exposes the BUNDLED import functions to the console. A console `import()` loads a SEPARATE copy of every module,
+    // whose asset registry the evaluators cannot see, so anything that must appear in the graph goes through here.
+    window._isolineImport = {
+      // options: everything importSTLAsNode accepts, plus render (default true: redraw the view) and frame (default true: frame the camera)
+      importSTLAsNode: async (arrayBuffer, options = {}) => {
+        const { render = true, frame = true, ...rest } = options;
+        if (rest.connectToOutput !== false) this._ensureOutputNode();   // a fresh scene has no Output node yet
+        const out = await importSTLAsNode(stateStore.nodeGraph, arrayBuffer, rest);
+        if (out.ok) {
+          if (render) this._refreshView();
+          if (frame) { this._boundingSphereCache = null; this.frameAll(false); }
+        }
+        return out;
+      },
+      listAssets: listImportedAssets,
+      memory: assetMemoryReport,
+      getAsset: getImportedAsset,
+      verifyAsset: verifyImportedAsset,
+      analyzeField: (options) => surfaceExtraction.analyzeField(stateStore.nodeGraph, this.evaluator, options),
+      extraction: surfaceExtraction,
+      removeAsset: (id) => { const r = removeImportedAsset(id); this._refreshView(); return r; },
+      collectUnused: (options) => { const r = collectUnusedAssets(stateStore.nodeGraph, options); if (r.length) this._refreshView(); return r; },
+      checkSelfIntersection: (id, options) => runSelfIntersectionCheck(id, options),
+      bakeVolume: (id, options) => bakeAssetVolume(id, options),
+      getVolume: (id) => getImportedAssetVolume(id),
+      setVolumeDefaults: (o) => setVolumeDefaults(o),
+      onVolumeEvent: (cb) => onAssetVolumeEvent(cb),
+      refresh: () => this._refreshView(),
+    };
+
+    // The GPU limits are read from the Ray March renderer WHEN A BAKE STARTS (it does not exist yet at this point).
+    setVolumeLimitsProvider(() => {
+      const gl = this.rayMarchRenderer && this.rayMarchRenderer._gl;
+      return gl ? { maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE), maxUnits: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) } : null;
+    });
+    // When a bake ends, the GPU views must redraw. generate() runs on EVERY render, so the shader text is rebuilt (placeholder
+    // replaced by the lookup) automatically; the render only has to be requested, because a still camera would never ask for one.
+    onAssetVolumeEvent(() => { this._rayMarchDirty = true; this._glslDirty = true; });
 
     // ── GLSL renderer (Phase 5a) ───────────────────────────────────────────
     this.glslEvaluator    = new GLSLEvaluator(stateStore.nodeGraph);
@@ -751,6 +813,7 @@ export class SceneManager {
   _removeFromScene(entry) {
     if (!entry.object) return;
     this.scene.remove(entry.object);
+    this._disposeObject3D(entry.object);   // every caller discards the old object; three.js re-uploads automatically if one is ever reused
     if (entry.instance) entry.instance.rendered = false;
   }
 
@@ -1548,6 +1611,10 @@ export class SceneManager {
     // from Auto-Fit's first version. For these two types, compute the
     // extent analytically from the array's own params instead.
     const arrayNode = stateStore.nodeGraph.nodes.get(nodeId);
+    if (arrayNode && arrayNode.type === 'importedGeometry') {
+      const s = this._importedWorldSphere(arrayNode);
+      if (s) return s.r;   // exact, from the mesh's own bounds
+    }
     const isArrayNode = arrayNode && (
       arrayNode.type === 'repeatNode' ||
       (arrayNode.type === 'tilingNode' && arrayNode.params?.extent === 'finite')
@@ -1741,10 +1808,15 @@ export class SceneManager {
       const fn = result?.sdf || result?.result;
       if (typeof fn !== 'function') return; // mapper/time/oscillator — no spatial extent
 
-      const r  = this.estimateNodeRadius(id);
-      const cx = node.transform?.posX ?? 0;
-      const cy = node.transform?.posY ?? 0;
-      const cz = node.transform?.posZ ?? 0;
+      let r  = this.estimateNodeRadius(id);
+      let cx = node.transform?.posX ?? 0;
+      let cy = node.transform?.posY ?? 0;
+      let cz = node.transform?.posZ ?? 0;
+      if (node.type === 'importedGeometry') {
+        // An imported mesh's local origin is NOT its centre: use the mesh's own bounds through the node's transform.
+        const s = this._importedWorldSphere(node);
+        if (s) { cx = s.x; cy = s.y; cz = s.z; r = s.r; }
+      }
       minX = Math.min(minX, cx-r); minY = Math.min(minY, cy-r); minZ = Math.min(minZ, cz-r);
       maxX = Math.max(maxX, cx+r); maxY = Math.max(maxY, cy+r); maxZ = Math.max(maxZ, cz+r);
       found = true;
@@ -2343,6 +2415,94 @@ export class SceneManager {
     clearTimeout(this._highlightTimers?.get(nodeId));
   }
 
+  // ── Macro API (Phase B). UI wiring comes in Phase D. ──────────────────────
+
+  /**
+   * Freeze a node: bake its current result and attach it as node._macro.
+   * Default materializer is a grid around the node. Pass options.bounds
+   * ([x0,y0,z0,x1,y1,z1]) for infinite shapes such as tilings, and
+   * options.resolution (default 48). options.materializer overrides both.
+   */
+  freezeNode(nodeId, options = {}) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    if (!node) throw new Error(`freezeNode: node ${nodeId} does not exist`);
+    let materializer = options.materializer;
+    if (!materializer) {
+      const r = this.estimateNodeRadius(nodeId) * 1.25 + 0.5;
+      let c = { x: node.transform?.posX ?? 0, y: node.transform?.posY ?? 0, z: node.transform?.posZ ?? 0 };
+      if (node.type === 'importedGeometry') {   // an imported mesh's own origin is not its centre
+        const s = this._importedWorldSphere(node);
+        if (s) c = { x: s.x, y: s.y, z: s.z };
+      }
+      const bounds = options.bounds ?? [c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r];
+      materializer = gridMaterializer({ bounds, resolution: options.resolution ?? 48 });
+    }
+    node._macro = Macro.freeze(nodeId, this.macroContext, { ...options, materializer });
+    node._macroStatus = { status: 'valid', reasons: [] };
+    this.evaluator.invalidate();
+    return node._macro;
+  }
+
+  rebakeNode(nodeId) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    if (!node?._macro) throw new Error(`rebakeNode: node ${nodeId} has no frozen Macro`);
+    node._macro.rebake(this.macroContext);
+    node._macroStatus = { status: 'valid', reasons: [] };
+    this.evaluator.invalidate();
+    return node._macro;
+  }
+
+  unfreezeNode(nodeId) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    if (!node) return;
+    delete node._macro;
+    delete node._macroStatus;
+    this.evaluator.invalidate();
+  }
+
+  /** Full check (rebuilds IR), or null if the node is not frozen. */
+  macroStatus(nodeId) {
+    const node = stateStore.nodeGraph.nodes.get(nodeId);
+    return node?._macro ? node._macro.status(this.macroContext) : null;
+  }
+
+  // ── Import support ────────────────────────────────────────────────────────
+
+  /** World-space bounding sphere {x,y,z,r} of an imported mesh node: the mesh's own bounds through the node's transform. */
+  _importedWorldSphere(node) {
+    const asset = getImportedAsset(node.params && node.params.assetId);
+    if (!asset) return null;
+    const b = asset.geometry.bounds;
+    const c = applyForwardTransform3D(
+      { x: (b.min[0] + b.max[0]) / 2, y: (b.min[1] + b.max[1]) / 2, z: (b.min[2] + b.max[2]) / 2 }, node.transform || {});
+    return { x: c.x, y: c.y, z: c.z, r: 0.5 * b.diagonal * Math.abs(node.transform?.scale ?? 1) };
+  }
+
+  /** Re-evaluate and redraw after the graph was changed from outside the UI (the importer, the console). */
+  _refreshView() {
+    this.evaluator.graph = stateStore.nodeGraph;
+    this.evaluator.invalidate();
+    this._boundingSphereCache = null;
+    this._glslDirty = true;
+    this._rayMarchDirty = true;
+    if (this.renderMode !== 'marchingSquares') return;   // the GPU modes redraw by themselves once flagged dirty
+    let out = null;
+    stateStore.nodeGraph.nodes.forEach(n => { if (n.type === 'outputNode') out = n; });
+    const root = out ? this.evaluator.getRootSDF() : null;
+    if (root) this.renderSDF(root, out.params.renderMethod ?? 'contours (2D)');
+    else if (this.currentSchur) { this._removeFromScene(this.currentSchur); this.currentSchur = null; }
+  }
+
+  /** Free the GPU buffers of a three.js object that has been removed from the scene for good. */
+  _disposeObject3D(obj) {
+    if (!obj || !obj.traverse) return;
+    obj.traverse((child) => {
+      if (child.geometry && child.geometry.dispose) child.geometry.dispose();
+      const m = child.material;
+      (Array.isArray(m) ? m : (m ? [m] : [])).forEach((mm) => { if (mm && mm.dispose) mm.dispose(); });
+    });
+  }
+
   _buildSchurObject(schur, method, sdfOverride = null, bounds2D = null, bounds3D = null, resolution = 150) {
     // Use caller-supplied bounds (from adaptive logic in renderSDF) if provided,
     // otherwise fall back to effective bounds computed from the output node's
@@ -2394,7 +2554,7 @@ export class SceneManager {
         const loops = meshCreator.marchingSquares(
           sdfFn, bounds2D, safeResolution, renderTime
         );
-        const arcs = meshCreator.fitArcs(loops.flat());
+        const arcs = loops.flatMap(loop => meshCreator.fitArcs(loop));
         return meshCreator.createArcObject(arcs, { segments: 64 });
       }
       case "surface (3D)": {
@@ -2441,6 +2601,15 @@ export class SceneManager {
     let foundAny = false;
 
     graph.nodes.forEach(node => {
+      if (node.type === 'importedGeometry') {
+        const s = this._importedWorldSphere(node);
+        if (s) {
+          minX = Math.min(minX, s.x - s.r); minY = Math.min(minY, s.y - s.r);
+          maxX = Math.max(maxX, s.x + s.r); maxY = Math.max(maxY, s.y + s.r);
+          foundAny = true;
+        }
+        return;
+      }
       if (!BOUNDED_GEOM.has(node.type)) return;
 
       const p  = node.params;
@@ -3220,7 +3389,7 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     this._glslDirty = true;
     const time = (performance.now() - this._startTime) / 1000;
 
-    if (!this._graphIsRenderable()) return;
+    if (!this._graphIsRenderable()) { if (this.sdfRenderer.releaseAllTextures) this.sdfRenderer.releaseAllTextures(); return; }
 
     const { source, uniforms, vecUniforms, intUniforms, rootFn } = this.glslEvaluator.generate(time, '2d');
 
@@ -3293,7 +3462,7 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     // this method directly — none of them depended on this self-set.
     const time = (performance.now() - this._startTime) / 1000;
 
-    if (!this._graphIsRenderable()) return;
+    if (!this._graphIsRenderable()) { if (this.rayMarchRenderer.releaseAllTextures) this.rayMarchRenderer.releaseAllTextures(); return; }
 
     const { source, uniforms, vecUniforms, intUniforms, rootFn } = this.glslEvaluator.generate(time, '3d');
     if (!source || !rootFn) {
@@ -3570,7 +3739,7 @@ _adaptRenderScale2D(scaleCap = 1.0) {
   _sceneHas3D() {
     const TYPES_3D = new Set([
       'sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane',
-      'extrudeNode', 'revolveNode',
+      'extrudeNode', 'revolveNode', 'importedGeometry',
     ]);
     let found = false;
     stateStore.nodeGraph.nodes.forEach(n => {
@@ -3761,6 +3930,23 @@ _adaptRenderScale2D(scaleCap = 1.0) {
 
     return { ok: true, triangles: triCount, sizeKB, filename, topology };
   }
+
+  // ── Export: thin wrappers around the export run in src/export/surfaceExtraction.js (the dialog in NodeCanvas.js uses them) ──
+  _exportTime() { return this._lastRenderedTime ?? this.evaluator._time ?? 0; }
+
+  /** Blocks that can be exported on their own: everything that makes a shape (not mappers, time blocks or the Output node). */
+  listExportableBlocks() {
+    const out = [];
+    stateStore.nodeGraph.nodes.forEach((n, id) => {
+      if (n.type === 'outputNode' || /Mapper$/.test(n.type) || n.type === 'timeNode' || n.type === 'oscillatorNode') return;
+      out.push({ id, type: n.type });
+    });
+    return out;
+  }
+
+  exportPreflight(options = {}) { return surfaceExtraction.preflightExport(stateStore.nodeGraph, { time: this._exportTime(), ...options }); }
+
+  exportRun(options = {}) { return surfaceExtraction.exportScene(stateStore.nodeGraph, { time: this._exportTime(), ...options }); }
 
   _ensureOutputNode() {
     let outputNode = null;
