@@ -1,5 +1,6 @@
 // src/utils/surfaceMask.js
 import { buildTangentFrameFromNormal } from './differentialGeometry.js';
+import { applyForwardTransform3D, isIdentityTransform } from './transform3D.js';
 //
 // ── Purpose ──────────────────────────────────────────────────────────────────
 // Canonical data shape and CPU evaluator for a node's optional "painted
@@ -135,6 +136,38 @@ export function computeMaskDomeRadius(samples, explicitRadius) {
   // so for a sharper result, lower Falloff Radius BEFORE painting.
   const coverageFloor = maxNearest * 2.0;
   return Math.max(explicit, coverageFloor);
+}
+
+/**
+ * Moves a mask from its host's own LOCAL space into the host's PARENT space (where the host's finished
+ * distance function lives). Samples are stored in local space; every reader that queries with a
+ * parent-space point must read this copy. Positions use the node's forward transform; normals and
+ * tangents only turn; lengths scale; curvature divides by the scale. Identity transform: same object back.
+ */
+export function maskToParentSpace(mask, t) {
+  if (!mask || !t || isIdentityTransform(t) || !Array.isArray(mask.samples) || mask.samples.length === 0) return mask;
+  const raw = Math.abs(t.scale ?? 1), sc = raw > 1e-6 ? raw : 1e-6;
+  const rot = (x, y, z) => {
+    const rx = t.rotateX ?? 0, ry = t.rotateY ?? 0, rz = t.rotateZ ?? 0;
+    if (rx !== 0) { const c = Math.cos(rx), s = Math.sin(rx), ny = y * c - z * s, nz = y * s + z * c; y = ny; z = nz; }
+    if (ry !== 0) { const c = Math.cos(ry), s = Math.sin(ry), nx = x * c + z * s, nz = -x * s + z * c; x = nx; z = nz; }
+    if (rz !== 0) { const c = Math.cos(rz), s = Math.sin(rz), nx = x * c - y * s, ny = x * s + y * c; x = nx; y = ny; }
+    return { x, y, z };
+  };
+  const samples = mask.samples.map((s) => {
+    const p = applyForwardTransform3D(s, t);
+    const o = { ...s, x: p.x, y: p.y, z: p.z };
+    if (isFinite(s.nx)) { const v = rot(s.nx, s.ny, s.nz); o.nx = v.x; o.ny = v.y; o.nz = v.z; }
+    if (isFinite(s.tx)) { const v = rot(s.tx, s.ty, s.tz); o.tx = v.x; o.ty = v.y; o.tz = v.z; }
+    if (isFinite(s.bx)) { const v = rot(s.bx, s.by, s.bz); o.bx = v.x; o.by = v.y; o.bz = v.z; }
+    if (isFinite(s.Sxx)) { o.Sxx = s.Sxx / sc; o.Sxy = s.Sxy / sc; o.Syy = s.Syy / sc; }
+    return o;
+  });
+  return {
+    ...mask, samples,
+    falloffRadius: (mask.falloffRadius ?? 0.4) * sc,
+    strokeLengths: Array.isArray(mask.strokeLengths) ? mask.strokeLengths.map((l) => l * sc) : mask.strokeLengths,
+  };
 }
 
 /** True if this node's mask has any painted content worth evaluating. */

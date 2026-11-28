@@ -1,0 +1,1873 @@
+// Isoline test suite — generated file. Paste the whole file into the browser console, then run:  await window.isolineSuite();
+// (the first four functions below are the older individual tests, kept as they are and run as parts of the suite)
+
+window.isolinePrimitiveAndTimeTest = async function () {
+  const sm = window._sceneManager, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport;
+  if (!API || !API.analyzeField) { console.error('Apply the edits and reload the page (window._isolineImport.analyzeField is missing).'); return; }
+
+  const LOG = console.log.bind(console);
+  const quiet = { log: console.log, info: console.info, debug: console.debug, trace: console.trace };
+  const origConsoleError = console.error;
+  const pageErrors = [];
+  console.log = console.info = console.debug = console.trace = () => {};
+  console.error = (...a) => { pageErrors.push(a.map(String).join(' ').slice(0, 300)); origConsoleError.apply(console, a); };
+  const onWinErr = (e) => pageErrors.push(String(e.message || e).slice(0, 300));
+  window.addEventListener('error', onWinErr);
+
+  const results = [];
+  const check = (ok, label, detail = '') => { results.push({ label, pass: !!ok }); LOG(`${ok ? '✅' : '❌'} ${label}${detail ? ' — ' + detail : ''}`); };
+  const saved = { graph: graph.serialize(), time: ev._time };
+
+  const build = (fn, time = 0) => {
+    graph.clear(); ev.invalidate();
+    const out = sm._ensureOutputNode();
+    const b = {
+      add: (type, params = {}, tf = null) => graph.addNode(type, params, { x: 0, y: 0 }, null, tf),
+      link: (from, fromPort, to, toPort) => graph.addEdge(from.id, fromPort, to.id, toPort),
+      send: (n, port = 'sdf') => graph.addEdge(n.id, port, out.id, 'sdf'),
+    };
+    fn(b); ev.invalidate(); ev.setTime(time);
+    return API.analyzeField({ time });
+  };
+  const find = (an, type) => an.nodes.find(n => n.type === type);
+  const hasNote = (an, re) => an.notes.some(x => re.test(x.note));
+  const near = (a, b) => Math.abs(a - b) < 1e-9;
+
+  // Largest slope between random nearby point pairs, close to the surface (where an inexact formula would show).
+  const slopeAudit = (seed) => {
+    const root = ev.getRootSDF();
+    let s = (seed >>> 0) || 1; const rng = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    let max = 0, used = 0;
+    for (let i = 0; i < 40000 && used < 6000; i++) {
+      const p = { x: rng() * 6 - 3, y: rng() * 6 - 3, z: rng() * 6 - 3 };
+      const v0 = root(p, [], 0);
+      if (!Number.isFinite(v0) || Math.abs(v0) > 0.6) continue;
+      let dx = rng() * 2 - 1, dy = rng() * 2 - 1, dz = rng() * 2 - 1;
+      const l = Math.hypot(dx, dy, dz) || 1, h = 0.005 + rng() * 0.15;
+      const v1 = root({ x: p.x + dx / l * h, y: p.y + dy / l * h, z: p.z + dz / l * h }, [], 0);
+      if (!Number.isFinite(v1)) continue;
+      used++; max = Math.max(max, Math.abs(v1 - v0) / h);
+    }
+    return { max, used };
+  };
+
+  try {
+    // ── cone ──
+    let an = build((b) => b.send(b.add('cone', { radius: 1, height: 2 })));
+    let L = find(an, 'cone').L, au = slopeAudit(11);
+    check(near(L, (0.5 + Math.sqrt(4.25)) / 2), 'Cone (radius 1, height 2): the speed limit is the safe bound 1.28, not 1', `L = ${L.toFixed(4)}`);
+    check(au.max <= L + 1e-9, 'Cone: no slope measured near the surface exceeds the claimed limit', `largest slope seen ${au.max.toFixed(4)} in ${au.used} pairs${au.max > 1.0001 ? ' (the cone is NOT an exact distance)' : ' (the cone behaves like an exact distance)'}`);
+    an = build((b) => b.send(b.add('cone', { radius: 2, height: 1 })));
+    L = find(an, 'cone').L; au = slopeAudit(12);
+    check(near(L, (2 + Math.sqrt(8)) / 2), 'Wide cone (radius 2, height 1): the bound follows the shape', `L = ${L.toFixed(4)}`);
+    check(au.max <= L + 1e-9, 'Wide cone: no slope measured near the surface exceeds the claimed limit', `largest slope seen ${au.max.toFixed(4)} in ${au.used} pairs`);
+
+    // ── triangle ──
+    an = build((b) => b.send(b.add('triangle', { size: 1.3, cornerRounding: 1.5 })));
+    check(near(find(an, 'triangle').L, 1.15), 'Triangle with rounding 1.5: the speed limit is 1.15');
+    check(!hasNote(an, /no thickness/), 'Triangle with rounding: no "no thickness" warning (it has a thickness)');
+    an = build((b) => b.send(b.add('triangle', { size: 1.3, cornerRounding: 0 })));
+    check(near(find(an, 'triangle').L, 1) && hasNote(an, /no thickness/), 'Triangle without rounding: speed limit 1, and the report warns that it has no thickness');
+
+    // ── notes ──
+    an = build((b) => { b.send(b.add('lineSegment', { x1: -1, y1: 0, x2: 1, y2: 0.5 })); b.send(b.add('arc', { radius: 1.2, startAngle: 0, endAngle: 3.1, segments: 8 })); });
+    check(an.notes.filter(x => /no thickness/.test(x.note)).length === 2, 'Line segment and arc: both warn that they have no thickness');
+    an = build((b) => b.send(b.add('cylinder', { radius: 1, height: 2, capped: 'no', cornerRounding: 0 })));
+    check(hasNote(an, /uncapped cylinder is infinite/), 'Uncapped cylinder: the report says it is infinite along its axis');
+    an = build((b) => b.send(b.add('cylinder', { radius: 1, height: 2, capped: 'yes', cornerRounding: 0 })));
+    check(!hasNote(an, /uncapped cylinder/), 'Capped cylinder: no such warning');
+    an = build((b) => b.send(b.add('plane', { nx: 0, ny: 1, nz: 0, offset: 0 })));
+    check(hasNote(an, /infinite half-space/), 'Plane: the report says it is an infinite half-space');
+
+    // ── time ──
+    an = build((b) => {
+      const s = b.add('sphere', { radius: 1.2 });
+      const n = b.add('noiseDisplaceNode', { amplitude: 0.2, frequency: 3, animated: 'yes', speed: 0.4, useMaskFromInput: 'no' });
+      b.link(s, 'sdf', n, 'sdf');
+      b.link(b.add('sinusoidalMapper', { a: 0.2, b: 4, c: 0, e: 0, band: 1, animated: 'yes', speed: 0.8 }), 'mapper', n, 'mapper');
+      b.send(n, 'result');
+      const mo = b.add('morphBlend', { t: 0.4, animated: 'no', speed: 0.8, maskFrom: 'none' });
+      b.link(b.add('sphere', { radius: 0.5 }, { posX: 2 }), 'sdf', mo, 'sdfA'); b.link(b.add('sphere', { radius: 0.7 }, { posX: -2 }), 'sdf', mo, 'sdfB');
+      b.send(mo, 'result');
+    }, 0.75);
+    const types = an.timeDependent.map(x => x.type);
+    check(an.time === 0.75, 'The report names the time of the snapshot (0.75)');
+    check(types.includes('noiseDisplaceNode') && types.includes('sinusoidalMapper'), 'The animated noise and the animated sinusoidal mapper are listed as time-dependent', types.join(', '));
+    check(!types.includes('morphBlend') && !types.includes('sphere'), 'A morph with animation switched off (a frozen variation) and plain shapes are NOT listed');
+    an = build((b) => {
+      const s = b.add('sphere', { radius: 1.1 });
+      const m = b.add('temporalMapper', { frequency: 1, amplitude: 0.4 });
+      b.link(b.add('polynomialMapper', { c0: 0, c1: 1, c2: 0, c3: 0, band: 1 }), 'mapper', m, 'base');
+      b.link(m, 'mapper', s, 'mapper'); b.send(s);
+    }, 0.3);
+    check(an.timeDependent.some(x => x.type === 'temporalMapper'), 'A temporal mapper is listed as time-dependent');
+    an = build((b) => b.send(b.add('sphere', { radius: 1 })), 0.5);
+    check(an.timeDependent.length === 0 && an.time === 0.5, 'A scene with nothing animated lists nothing, and still names its time');
+  } finally {
+    try { graph.clear(); graph.deserialize(saved.graph); ev.setTime(saved.time); ev.invalidate(); sm._refreshView(); } catch (e) { origConsoleError.call(console, 'Could not restore the scene:', e.message); }
+    window.removeEventListener('error', onWinErr);
+    console.error = origConsoleError;
+    console.log = quiet.log; console.info = quiet.info; console.debug = quiet.debug; console.trace = quiet.trace;
+  }
+  check(pageErrors.length === 0, `No console errors during the run${pageErrors.length ? ': ' + pageErrors.slice(0, 3).join(' | ') : ''}`);
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== isolinePrimitiveAndTimeTest: ${passed}/${results.length} passed ===`);
+  return { passed, total: results.length };
+};
+
+
+window.isolineAnalysisTest = async function (opts = {}) {
+  const o = { balls: 220, points: 24, ...opts };
+  const sm = window._sceneManager, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport;
+  if (!API || !API.analyzeField) { console.error('Apply the edits and reload the page (window._isolineImport.analyzeField is missing).'); return; }
+
+  const LOG = console.log.bind(console);
+  const quiet = { log: console.log, info: console.info, debug: console.debug, trace: console.trace };
+  const origConsoleError = console.error;
+  const pageErrors = [];
+  console.log = console.info = console.debug = console.trace = () => {};
+  console.error = (...a) => { pageErrors.push(a.map(String).join(' ').slice(0, 300)); origConsoleError.apply(console, a); };
+  const onWinErr = (e) => pageErrors.push(String(e.message || e).slice(0, 300));
+  window.addEventListener('error', onWinErr);
+
+  const results = [];
+  const report = (ok, label, detail = '') => { results.push({ label, pass: !!ok }); LOG(`${ok ? '✅' : '❌'} ${label}${detail ? ' — ' + detail : ''}`); };
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const banner = document.createElement('div');
+  banner.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:100000;max-width:640px;padding:10px 14px;background:rgba(20,20,30,0.93);color:#fff;font:13px/1.45 system-ui,sans-serif;border:1px solid #999;border-radius:6px;pointer-events:none';
+  document.body.appendChild(banner);
+
+  const makeRng = (seed) => { let s = (seed >>> 0) || 1; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; };
+  const saved = { graph: graph.serialize(), time: ev._time };
+
+  // ── scene builder ──
+  const make = () => {
+    graph.clear(); ev.invalidate();
+    const out = sm._ensureOutputNode();
+    return {
+      out,
+      add: (type, params = {}, transform = null) => graph.addNode(type, params, { x: 0, y: 0 }, null, transform),
+      link: (from, fromPort, to, toPort) => graph.addEdge(from.id, fromPort, to.id, toPort),
+      send: (n, port = 'sdf') => graph.addEdge(n.id, port, out.id, 'sdf'),
+    };
+  };
+  const paint = () => ({ enabled: true, mode: 'euclidean', falloffRadius: 0.6, normalThreshold: -1, strokeBreaks: [], strokeLengths: [],
+    samples: [{ x: 1.0, y: 0, z: 0, nx: 1, ny: 0, nz: 0, w: 1 }, { x: 1.0, y: 0.5, z: 0, nx: 1, ny: 0, nz: 0, w: 1 }] });
+  const T0 = { posX: 0.35, posY: -0.25, posZ: 0.2, rotateX: 0.5, rotateY: 0.3, rotateZ: 0.2, scale: 1.3 };
+
+  // ── the scene list ──
+  const scenes = [];
+  const S = (name, expect, build, extra = {}) => scenes.push({ name, expect, build, ...extra });
+
+  const prim = (type, params) => S(`shape: ${type}, moved, turned and scaled`, 'proven', (b) => b.send(b.add(type, params, T0)));
+  prim('sphere', { radius: 1.3 });
+  prim('box', { width: 2, height: 1.4, depth: 1.8, cornerRounding: 0.1 });
+  prim('cylinder', { radius: 0.9, height: 2, capped: 'yes', cornerRounding: 0.05 });
+  prim('cylinder', { radius: 0.9, height: 2, capped: 'no', cornerRounding: 0 });
+  prim('capsule', { radius: 0.5, height: 2 });
+  prim('torus', { majorRadius: 1.4, minorRadius: 0.45 });
+  prim('cone', { radius: 1, height: 2 });
+  prim('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 });
+  prim('circle', { radius: 1.1 });
+  prim('regularPolygon', { sides: 6, size: 1.2 });
+  prim('polytope', { vertices: '[[-1,-1],[1,-1],[0.4,1.2],[-1,1]]' });
+  prim('lineSegment', { x1: -1, y1: -0.5, x2: 1, y2: 0.6 });
+  prim('triangle', { size: 1.3, cornerRounding: 0.1 });
+  prim('arc', { radius: 1.4, startAngle: 0, endAngle: 3.14, segments: 12 });
+
+  const mapperScene = (name, make2, extra = {}) => S(`mapper: ${name}`, 'proven', (b) => {
+    const sph = b.add('sphere', { radius: 1.1 }, extra.transform || null);
+    if (extra.mask) sph.mask = paint();
+    b.link(make2(b), 'mapper', sph, 'mapper'); b.send(sph);
+  }, extra);
+  const POLY = { c0: 0.05, c1: 1.2, c2: 0.6, c3: -0.4, band: 1.5 };
+  const SIN = { a: 0.3, b: 5, c: 0.4, e: 0.05, band: 1.5, animated: 'no', speed: 0.8 };
+  mapperScene('polynomial', (b) => b.add('polynomialMapper', POLY));
+  mapperScene('sinusoidal', (b) => b.add('sinusoidalMapper', SIN));
+  mapperScene('sinusoidal, animated', (b) => b.add('sinusoidalMapper', { ...SIN, animated: 'yes' }), { time: 0.9 });
+  mapperScene('exponential', (b) => b.add('exponentialMapper', { a: 0.5, b: 0.8, c: -0.3 }));
+  mapperScene('logarithmic', (b) => b.add('logarithmicMapper', { a: 0.5, b: 1, c: 1, e: 0 }));
+  mapperScene('power, b = 2', (b) => b.add('powerMapper', { a: 1, b: 2, c: 0 }));
+  mapperScene('power, b = 0.5', (b) => b.add('powerMapper', { a: 1, b: 0.5, c: 0 }));
+  mapperScene('periodic', (b) => { const m = b.add('periodicMapper', { period: 1.5 }); b.link(b.add('sinusoidalMapper', SIN), 'mapper', m, 'base'); return m; });
+  mapperScene('temporal', (b) => { const m = b.add('temporalMapper', { frequency: 1, amplitude: 0.5 }); b.link(b.add('polynomialMapper', POLY), 'mapper', m, 'base'); return m; }, { time: 0.3 });
+  mapperScene('recursive', (b) => { const m = b.add('recursiveMapper', { iterations: 3, strength: 0.5 }); b.link(b.add('polynomialMapper', POLY), 'mapper', m, 'base'); return m; });
+  mapperScene('blended', (b) => { const m = b.add('blendedMapper', { blendFactor: 0.4 }); b.link(b.add('polynomialMapper', POLY), 'mapper', m, 'mapperA'); b.link(b.add('sinusoidalMapper', SIN), 'mapper', m, 'mapperB'); return m; });
+  for (const comb of ['add', 'subtract', 'multiply', 'divide', 'min', 'max']) {
+    mapperScene(`composite, ${comb}`, (b) => { const m = b.add('compositeMapper', { combiner: comb }); b.link(b.add('polynomialMapper', POLY), 'mapper', m, 'mapperA'); b.link(b.add('sinusoidalMapper', SIN), 'mapper', m, 'mapperB'); return m; });
+  }
+  mapperScene('polynomial with a painted region and a scaled block', (b) => b.add('polynomialMapper', POLY), { mask: true, transform: { scale: 1.4, posX: 0.2 } });
+
+  const blendScene = (type, params, expect, extra = {}) => S(`blend: ${type} ${JSON.stringify(params)}`, expect, (b) => {
+    const A = b.add('sphere', { radius: 1.2 }, { posX: 0.4 });
+    const B = b.add('box', { width: 1.6, height: 1.2, depth: 1.4, cornerRounding: 0 }, { posX: -0.5, posY: 0.2, rotateZ: 0.4 });
+    if (extra.mask) A.mask = paint();
+    const N = b.add(type, params);
+    b.link(A, 'sdf', N, 'sdfA'); b.link(B, 'sdf', N, 'sdfB'); b.send(N, 'result');
+  }, extra);
+  for (const s of [0, 1, 8, 32]) blendScene('rUnion', { smoothness: s, maskFrom: 'none' }, 'proven');
+  blendScene('rIntersection', { smoothness: 8, maskFrom: 'none' }, 'proven');
+  blendScene('rDifference', { smoothness: 8, maskFrom: 'none' }, 'proven');
+  blendScene('rDifference', { smoothness: 1, maskFrom: 'none' }, 'proven');
+  blendScene('rBlend', { operation: 'difference', smoothness: 3, maskFrom: 'none' }, 'proven');
+  blendScene('schurBlend', { operation: 'union', smoothness: 8, isoOffset: 0.15 }, 'proven');
+  blendScene('schurBlend', { operation: 'difference', smoothness: 8, isoOffset: 0.15 }, 'proven');
+  blendScene('morphBlend', { t: 0.3, animated: 'no', speed: 0.8, maskFrom: 'none' }, 'proven');
+  blendScene('morphBlend', { t: 0.3, animated: 'yes', speed: 0.8, maskFrom: 'none' }, 'proven', { time: 0.7 });
+  blendScene('rUnion', { smoothness: 8, maskFrom: 'sdfA' }, 'proven', { mask: true });
+  blendScene('rUnion', { smoothness: 0.5, maskFrom: 'none' }, 'notGuaranteed');
+
+  for (const lat of ['square', 'hexagonal', 'triangular', 'brick']) for (const ext of ['infinite', 'finite']) {
+    S(`tiling: ${lat}, ${ext} (the base shape crosses the cell borders)`, 'proven', (b) => {
+      const base = b.add('box', { width: 1.6, height: 1.0, depth: 1.2, cornerRounding: 0 }, { posX: 0.6, posY: 0.3 });
+      const t = b.add('tilingNode', { lattice: lat, periodX: 2.2, periodY: 2.0, periodZ: 2.5, offsetX: 0.15, offsetY: -0.1, isoOffset: 0, extent: ext, countX: 3, countY: 3, countZ: 2 });
+      b.link(base, 'sdf', t, 'sdf'); b.send(t, 'result');
+    });
+  }
+  S('tiling: square, infinite, with its own turn and scale and a boundary offset', 'proven', (b) => {
+    const base = b.add('sphere', { radius: 0.9 }, { posX: 0.5 });
+    const t = b.add('tilingNode', { lattice: 'square', periodX: 2.4, periodY: 2.4, periodZ: 3, offsetX: 0, offsetY: 0, isoOffset: 0.15, extent: 'infinite', countX: 3, countY: 3, countZ: 1 }, { rotateZ: 0.4, scale: 0.8, posX: 0.3 });
+    b.link(base, 'sdf', t, 'sdf'); b.send(t, 'result');
+  });
+
+  S('repeat', 'proven', (b) => { const n = b.add('repeatNode', { countX: 3, countY: 2, countZ: 2, spacingX: 2.4, spacingY: 2, spacingZ: 2.2 }); b.link(b.add('box', { width: 1.2, height: 1, depth: 1, cornerRounding: 0 }, { posX: 0.3 }), 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('position / orient', 'proven', (b) => { const n = b.add('transform3DNode', { posX: 0.5, posY: -0.4, posZ: 0.3, rotateX: 0.4, rotateY: 0.7, rotateZ: 0.1 }); b.link(b.add('box', { width: 2, height: 1, depth: 1.4, cornerRounding: 0 }), 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('twist', 'proven', (b) => { const n = b.add('twistNode', { strength: 0.9 }); b.link(b.add('box', { width: 1.2, height: 3, depth: 1.2, cornerRounding: 0 }, { posX: 0.4 }), 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('bend', 'proven', (b) => { const n = b.add('bendNode', { strength: 0.4 }); b.link(b.add('box', { width: 3, height: 1, depth: 1.2, cornerRounding: 0 }, { posY: 0.3 }), 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('noise', 'proven', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.25, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('noise, animated', 'proven', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.25, frequency: 4, animated: 'yes', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, { time: 0.6 });
+  S('noise, confined to a painted region', 'proven', (b) => { const s = b.add('sphere', { radius: 1.2 }); s.mask = paint(); const n = b.add('noiseDisplaceNode', { amplitude: 0.25, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'yes' }); b.link(s, 'sdf', n, 'sdf'); b.send(n, 'result'); });
+  S('output placement (the whole scene moved and turned)', 'proven', (b) => {
+    b.send(b.add('sphere', { radius: 1.1 }, { posX: 0.5 }));
+    graph.updateNodeParam(b.out.id, 'posX', 0.6); graph.updateNodeParam(b.out.id, 'rotateY', 0.5); graph.updateNodeParam(b.out.id, 'rotateX', 0.3);
+  });
+  S('two shapes into the Output node (combined with min)', 'proven', (b) => { b.send(b.add('sphere', { radius: 1 }, { posX: -1 })); b.send(b.add('box', { width: 1.4, height: 1.4, depth: 1.4, cornerRounding: 0 }, { posX: 1.2 })); });
+
+  S('decoration (embed): proven everywhere (interval arithmetic over the coordinate frames)', 'proven', (b) => {
+    const host = b.add('sphere', { radius: 1.4 }), guest = b.add('sphere', { radius: 0.35 });
+    const e = b.add('embedNode', { operation: 'emboss', width: 0.06, anchorX: 0, anchorY: 1.4, anchorZ: 0, regionSize: 0.7, depth: 0.3, edgeSoftness: 0.25, seamSmoothness: 0, regionId: 0, guestConfigs: [] });
+    b.link(host, 'sdf', e, 'hostSdf'); b.link(guest, 'sdf', e, 'guestSdf'); b.send(e, 'result');
+  }, { after: (an) => {
+    const far = an.bound({ c: { x: -2.5, y: -2.5, z: -2.5 }, r: 0.2 }), on = an.bound({ c: { x: 0, y: 1.4, z: 0 }, r: 0.2 });
+    return { ok: an.estimatedRegions.length === 0 && far.label === 'proven' && on.label === 'proven',
+      text: `a ball far from the decoration and a ball on it are both proven, and no region is merely estimated [estimated regions: ${an.estimatedRegions.length} ${JSON.stringify(an.estimatedRegions).slice(0, 240)}; far ball ${far.label}; ball on the decoration ${on.label}]` };
+  } });
+  const fallback = (name, type, params, input = 'circle', inParams = { radius: 1.1 }) => S(`not in the proof list yet: ${name}`, 'estimated', (b) => {
+    const n = b.add(type, params); b.link(b.add(input, inParams), 'sdf', n, 'sdf'); b.send(n, 'result');
+  });
+  fallback('IFS fold', 'ifsBlend', { transformMode: 'fold2d', iterations: 3, foldRotation: 0.2, foldScale: 2, foldOffsetX: 1, foldOffsetY: 1, foldEnvelope: 1 });
+  fallback('symmetry fold', 'symmetryFoldNode', { folds: 5, foldCenterX: 0, foldCenterY: 0, rotation: 0.2, reflectX: 'no', reflectY: 'no' });
+  fallback('symmetry orbit', 'symmetryOrbitNode', { folds: 4, orbitCenterX: 0, orbitCenterY: 0, rotation: 0, reflectX: 'no', combiner: 'min', smoothness: 8 });
+  fallback('Möbius', 'mobiusNode', { aRe: 1, aIm: 0.2, bRe: 0.3, bIm: 0, cRe: 0.1, cIm: 0, dRe: 1, dIm: 0 });
+  fallback('extrude', 'extrudeNode', { height: 1.5 });
+  fallback('revolve', 'revolveNode', { offset: 0.8, axis: 'Y' });
+  S('a frozen part is estimated', 'estimated', (b) => { const s = b.add('sphere', { radius: 1.2 }); b.send(s); sm.freezeNode(s.id, { resolution: 12 }); });
+  S('one estimated block under a proven blend makes the whole scene estimated', 'estimated', (b) => {
+    const n = b.add('mobiusNode', { aRe: 1, aIm: 0.2, bRe: 0.3, bIm: 0, cRe: 0.1, cIm: 0, dRe: 1, dIm: 0 }); b.link(b.add('circle', { radius: 1.1 }), 'sdf', n, 'sdf');
+    const u = b.add('rUnion', { smoothness: 8, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1 }), 'sdf', u, 'sdfA'); b.link(n, 'result', u, 'sdfB'); b.send(u, 'result');
+  });
+
+  // ── the audit: try to catch the analysis lying ──
+  const audit = (an, time, seed) => {
+    const rng = makeRng(seed), root = ev.getRootSDF();
+    const counts = { proven: 0, estimated: 0, notGuaranteed: 0 }, viol = { proven: 0, estimated: 0, notGuaranteed: 0 };
+    let skipped = 0, nan = 0, first = null;
+    for (let k = 0; k < o.balls; k++) {
+      const c = { x: rng() * 6 - 3, y: rng() * 6 - 3, z: rng() * 6 - 3 };
+      const r = Math.exp(Math.log(0.01) + rng() * (Math.log(2) - Math.log(0.01)));
+      const b = an.bound({ c, r });
+      counts[b.label]++;
+      if (b.lo > 0 || b.hi < 0) skipped++;
+      for (let i = 0; i <= o.points; i++) {
+        let p = c;
+        if (i > 0) { let dx = rng() * 2 - 1, dy = rng() * 2 - 1, dz = rng() * 2 - 1; const l = Math.hypot(dx, dy, dz) || 1, rad = r * Math.cbrt(rng()); p = { x: c.x + dx / l * rad, y: c.y + dy / l * rad, z: c.z + dz / l * rad }; }
+        const v = root(p, [], time);
+        if (Number.isNaN(v)) { nan++; continue; }
+        const tol = 1e-9 * (1 + Math.abs(v));
+        if (v < b.lo - tol || v > b.hi + tol) { viol[b.label]++; if (!first) first = { c, r, p, v, lo: b.lo, hi: b.hi, label: b.label }; }
+      }
+    }
+    return { counts, viol, skipped, nan, first };
+  };
+
+  let seed = 100;
+  try {
+    for (const sc of scenes) {
+      banner.textContent = `Testing: ${sc.name}`;
+      await sleep(0);
+      try {
+        const b = make();
+        sc.build(b);
+        ev.invalidate(); ev.setTime(sc.time ?? 0);
+        const an = API.analyzeField({ time: sc.time ?? 0 });
+        if (!an.ok) { report(false, sc.name, an.error); continue; }
+        const au = audit(an, sc.time ?? 0, seed++);
+        const total = o.balls;
+        const labelOk = an.label === sc.expect;
+        const noLies = au.viol.proven === 0;
+        const allProven = sc.expect !== 'proven' || au.counts.proven === total;
+        const noNaN = sc.expect !== 'proven' || au.nan === 0;
+        const ok = labelOk && noLies && allProven && noNaN;
+        const detail = `label ${an.label}${labelOk ? '' : ` (expected ${sc.expect})`}; balls proven/estimated/other ${au.counts.proven}/${au.counts.estimated}/${au.counts.notGuaranteed}; ` +
+          `surface ruled out in ${Math.round(100 * au.skipped / total)}% of balls; wrong "proven" answers ${au.viol.proven}` +
+          (au.viol.estimated ? `; the estimate was exceeded ${au.viol.estimated} times` : '') + (au.nan ? `; ${au.nan} NaN values` : '');
+        report(ok, sc.name, ok ? detail : detail + (au.first ? ` | first lie: ball r=${au.first.r.toFixed(3)} claimed [${au.first.lo.toFixed(3)}, ${au.first.hi.toFixed(3)}] but the field is ${au.first.v.toFixed(3)} (${au.first.label})` : ''));
+        if (sc.after) { const r2 = sc.after(an); report(r2.ok, `${sc.name}: ${r2.text}`); }
+      } catch (e) { report(false, sc.name, `crashed: ${e.message}`); origConsoleError.call(console, e); }
+    }
+
+    // ── report-level checks ──
+    banner.textContent = 'Testing: report-level checks';
+    const b = make(); const sph = b.add('sphere', { radius: 1 }); const n2 = b.add('noiseDisplaceNode', { amplitude: 0.2, frequency: 3, animated: 'no', speed: 0.4, useMaskFromInput: 'no' });
+    b.link(sph, 'sdf', n2, 'sdf'); b.send(n2, 'result'); ev.invalidate();
+    const before = JSON.stringify(graph.serialize());
+    const a1 = API.analyzeField(), a2 = API.analyzeField();
+    const after = JSON.stringify(graph.serialize());
+    const probe = (an) => JSON.stringify([0, 1, 2, 3, 4, 5].map(i => an.bound({ c: { x: i - 2.5, y: 0.3 * i, z: -0.2 * i }, r: 0.1 * (i + 1) })));
+    report(before === after, 'Analysing does not change the scene');
+    report(probe(a1) === probe(a2) && JSON.stringify(a1.nodes) === JSON.stringify(a2.nodes), 'Analysing twice gives identical answers');
+    report(a1.summary.proven + a1.summary.estimated + a1.summary.notGuaranteed === a1.nodes.length && a1.nodes.length === 2, 'The summary counts add up to the number of blocks (sphere and noise = 2)');
+    report(a1.region.source === 'output' && a1.region.min[0] === -4 && a1.region.max[2] === 4, 'The default export region is the Output node\'s bounds');
+    report(API.analyzeField({ region: { min: [-1, -1, -1], max: [1, 1, 1] } }).region.source === 'user', 'A region given by the caller is used and labelled as the user\'s');
+    report(a1.notes.some(x => /noise/.test(x.note)), 'The noise block leaves a plain-language note in the report');
+    graph.clear(); ev.invalidate();
+    const none = API.analyzeField();
+    report(none.ok === false && /Output/.test(none.error), 'A scene without an Output node is refused with a clear message');
+  } finally {
+    banner.remove();
+    try { graph.clear(); graph.deserialize(saved.graph); ev.setTime(saved.time); ev.invalidate(); sm._refreshView(); } catch (e) { origConsoleError.call(console, 'Could not restore the scene:', e.message); }
+    window.removeEventListener('error', onWinErr);
+    console.error = origConsoleError;
+    console.log = quiet.log; console.info = quiet.info; console.debug = quiet.debug; console.trace = quiet.trace;
+  }
+  report(pageErrors.length === 0, `No console errors or uncaught exceptions during the run${pageErrors.length ? ': ' + pageErrors.slice(0, 3).join(' | ') : ''}`);
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== isolineAnalysisTest: ${passed}/${results.length} passed ===`);
+  return { passed, total: results.length };
+};
+
+
+window.isolineSearchTest = async function (opts = {}) {
+  const o = { noFile: false, fileSearchMs: 90000, ...opts };
+  let file = o.lampFile || null;
+  if (!o.noFile && !o.lampFile) {
+    file = await new Promise((resolve) => {
+      const i = document.createElement('input');
+      i.type = 'file'; i.accept = '.stl';
+      i.onchange = () => resolve(i.files[0] || null);
+      i.oncancel = () => resolve(null);
+      i.click();
+    });
+  }
+
+  const sm = window._sceneManager, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport;
+  const X = API && API.extraction;
+  if (!X || !X.searchSurface || !X.regionContact) { console.error('Apply the edits and reload the page (window._isolineImport.extraction.regionContact is missing).'); return; }
+
+  const LOG = console.log.bind(console);
+  const quiet = { log: console.log, info: console.info, debug: console.debug, trace: console.trace };
+  const origConsoleError = console.error;
+  const pageErrors = [];
+  console.log = console.info = console.debug = console.trace = () => {};
+  console.error = (...a) => { pageErrors.push(a.map(String).join(' ').slice(0, 300)); origConsoleError.apply(console, a); };
+  const onWinErr = (e) => pageErrors.push(String(e.message || e).slice(0, 300));
+  window.addEventListener('error', onWinErr);
+
+  const results = [];
+  const check = (ok, label, detail = '') => { results.push({ label, pass: !!ok }); LOG(`${ok ? '✅' : '❌'} ${label}${detail ? ' — ' + detail : ''}`); };
+  const info = (msg) => LOG(`ℹ️ ${msg}`);
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const banner = document.createElement('div');
+  banner.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:100000;max-width:640px;padding:10px 14px;background:rgba(20,20,30,0.93);color:#fff;font:13px/1.45 system-ui,sans-serif;border:1px solid #999;border-radius:6px;pointer-events:none';
+  document.body.appendChild(banner);
+  const say = async (t) => { banner.textContent = `Testing: ${t}`; await sleep(0); };
+
+  const savedGraph = graph.serialize(), savedTime = ev._time, savedAssets = new Set(API.listAssets().map(a => a.id));
+  const REGION = { min: [-2.2, -2.2, -2.2], max: [2.2, 2.2, 2.2] };
+  const diagOf = (r) => Math.hypot(r.max[0] - r.min[0], r.max[1] - r.min[1], r.max[2] - r.min[2]);
+
+  const make = () => {
+    graph.clear(); ev.invalidate();
+    const out = sm._ensureOutputNode();
+    return {
+      out,
+      add: (type, params = {}, tf = null) => graph.addNode(type, params, { x: 0, y: 0 }, null, tf),
+      link: (from, fromPort, to, toPort) => graph.addEdge(from.id, fromPort, to.id, toPort),
+      send: (n, port = 'sdf') => graph.addEdge(n.id, port, out.id, 'sdf'),
+    };
+  };
+  // region: an object, or null for "use the Output node's own bounds"
+  const analyse = (time = 0, region = REGION) => {
+    const snap = X.makeSnapshot(graph, { time });
+    return { snap, an: X.analyzeField(snap.graph, snap.evaluator, { time, region: region || undefined }) };
+  };
+  const BOX = (b, w, h, d, tf) => b.add('box', { width: w, height: h, depth: d, cornerRounding: 0 }, tf);
+  const keyOf = (i, j, k, M) => i + j * M + k * M * M;
+
+  // every grid cell whose 8 corners are not all on the same side, by brute force over the whole region
+  const bruteCells = (an, search) => {
+    const h = search.h, min = search.region.min, n = [0, 1, 2].map(k => Math.round((search.region.max[k] - min[k]) / h));
+    const M = Math.pow(2, search.levels) + 4, W = n[0] + 1, H = n[1] + 1;
+    const vals = new Float64Array(W * H * (n[2] + 1));
+    for (let k = 0; k <= n[2]; k++) for (let j = 0; j <= n[1]; j++) for (let i = 0; i <= n[0]; i++) vals[i + W * (j + H * k)] = an.field({ x: min[0] + i * h, y: min[1] + j * h, z: min[2] + k * h });
+    const cells = [];
+    for (let k = 0; k < n[2]; k++) for (let j = 0; j < n[1]; j++) for (let i = 0; i < n[0]; i++) {
+      let neg = 0;
+      for (let d = 0; d < 8; d++) if (vals[(i + (d & 1)) + W * ((j + ((d >> 1) & 1)) + H * (k + (d >> 2)))] < 0) neg++;
+      if (neg > 0 && neg < 8) cells.push([i, j, k]);
+    }
+    return { cells, M };
+  };
+  const lostCells = (an, search) => {
+    const { cells, M } = bruteCells(an, search);
+    const have = new Set(); for (let n = 0; n < search.leafCount; n++) have.add(keyOf(search.leaves[3 * n], search.leaves[3 * n + 1], search.leaves[3 * n + 2], M));
+    return { total: cells.length, missing: cells.filter(([i, j, k]) => !have.has(keyOf(i, j, k, M))).length };
+  };
+
+  // ── 1. completeness against brute force ──
+  const SCENES = [
+    ['sphere', (b) => b.send(b.add('sphere', { radius: 1.2 }, { posX: 0.3, posY: -0.2 })), 'proven'],
+    ['rounded box, turned', (b) => b.send(b.add('box', { width: 2, height: 1.4, depth: 1.8, cornerRounding: 0.15 }, { rotateX: 0.5, rotateY: 0.3, rotateZ: 0.2 })), 'proven'],
+    ['torus', (b) => b.send(b.add('torus', { majorRadius: 1.4, minorRadius: 0.45 })), 'proven'],
+    ['smooth union', (b) => { const n = b.add('rUnion', { smoothness: 8, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.1 }, { posX: 0.4 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 1.6, 1.2, 1.4, { posX: -0.5, rotateZ: 0.4 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 'proven'],
+    ['smooth difference', (b) => { const n = b.add('rDifference', { smoothness: 8, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.4 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 1.2, 1.2, 3, { posX: 0.6 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 'proven'],
+    ['twisted box', (b) => { const n = b.add('twistNode', { strength: 0.9 }); b.link(BOX(b, 1.2, 3, 1.2, { posX: 0.4 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 'proven'],
+    ['bent box', (b) => { const n = b.add('bendNode', { strength: 0.4 }); b.link(BOX(b, 3, 1, 1.2, { posY: 0.3 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 'proven'],
+    ['noisy sphere', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.15, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 'proven'],
+    ['hexagonal tiling, finite', (b) => { const t = b.add('tilingNode', { lattice: 'hexagonal', periodX: 2.2, periodY: 2.0, periodZ: 2.5, offsetX: 0.15, offsetY: -0.1, isoOffset: 0, extent: 'finite', countX: 3, countY: 3, countZ: 1 }); b.link(BOX(b, 1.4, 0.9, 1.2, { posX: 0.5, posY: 0.3 }), 'sdf', t, 'sdf'); b.send(t, 'result'); }, 'proven'],
+    ['sinusoidal mapper on a sphere', (b) => { const s = b.add('sphere', { radius: 1.2 }); b.link(b.add('sinusoidalMapper', { a: 0.15, b: 5, c: 0.4, e: 0, band: 1.5, animated: 'no', speed: 0.8 }), 'mapper', s, 'mapper'); b.send(s); }, 'proven'],
+    ['repeat', (b) => { const n = b.add('repeatNode', { countX: 2, countY: 2, countZ: 2, spacingX: 2.2, spacingY: 2.2, spacingZ: 2.2 }); b.link(b.add('sphere', { radius: 0.7 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 'proven'],
+    ['uncapped cylinder (an infinite column)', (b) => b.send(b.add('cylinder', { radius: 0.8, height: 2, capped: 'no', cornerRounding: 0 }, { rotateX: 0.4 })), 'proven'],
+    ['tilted plane (a half-space)', (b) => b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })), 'proven'],
+    ['decoration (embed)', (b) => { const e = b.add('embedNode', { operation: 'emboss', width: 0.06, anchorX: 0, anchorY: 1.4, anchorZ: 0, regionSize: 0.7, depth: 0.3, edgeSoftness: 0.25, seamSmoothness: 0, regionId: 0, guestConfigs: [] }); b.link(b.add('sphere', { radius: 1.4 }), 'sdf', e, 'hostSdf'); b.link(b.add('sphere', { radius: 0.35 }), 'sdf', e, 'guestSdf'); b.send(e, 'result'); }, 'proven'],
+    // The search runs on a snapshot of the LIVE construction, which has no frozen parts, so "proven" is the right answer here.
+    ['a frozen part', (b) => { const s0 = b.add('sphere', { radius: 1.2 }); b.send(s0); sm.freezeNode(s0.id, { resolution: 12 }); }, 'proven'],
+  ];
+  try {
+    for (const [name, build, expect] of SCENES) {
+      await say(`completeness: ${name}`);
+      try {
+        build(make()); ev.invalidate();
+        const { an } = analyse();
+        const search = await X.searchSurface(an, { thinnest: 0.2 });
+        const { total, missing } = lostCells(an, search);
+        const ruled = search.volumeShare.ruledOut, v = search.verification;
+        const ok = search.status === 'completed' && search.label === expect && (expect !== 'proven' || (missing === 0 && v.proven.violations === 0));
+        check(ok, `Search keeps every surface cell: ${name}`,
+          `${total} surface cells, ${search.leafCount} undecided cells kept (${total ? (search.leafCount / total).toFixed(1) : '-'}x), ${missing} surface cells lost, label ${search.label}${search.label === expect ? '' : ` (expected ${expect})`}, ` +
+          `ruled out by proof ${(100 * ruled.proven).toFixed(1)}% / by estimate ${(100 * ruled.estimated).toFixed(1)}% of the volume, ${search.calls} bound calls, ${Math.round(search.elapsedMs)} ms, ` +
+          `spot-check ${v.proven.points + v.estimated.points} points: ${v.proven.violations} proof violations, ${v.estimated.violations} estimate violations`);
+      } catch (e) { check(false, `Search keeps every surface cell: ${name}`, `crashed: ${e.message}`); origConsoleError.call(console, e); }
+    }
+
+    // ── 1b. the same scene must give the same answer every time ──
+    await say('determinism');
+    const embedBuild = SCENES.find(s => s[0] === 'a frozen part')[1];
+    const runEmbed = async () => { embedBuild(make()); ev.invalidate(); const { an } = analyse(); const s = await X.searchSurface(an, { thinnest: 0.2 }); return { s, an }; };
+    const d1 = await runEmbed(), d2 = await runEmbed();
+    const estL = (an) => an.nodes.filter(n => n.L).map(n => n.L.toFixed(9)).join(',');
+    check(d1.s.leafCount === d2.s.leafCount && d1.s.volumeShare.ruledOut.estimated === d2.s.volumeShare.ruledOut.estimated && estL(d1.an) === estL(d2.an),
+      'The same scene built twice (with different block numbers) gives identical estimates and an identical search',
+      `${d1.s.leafCount} vs ${d2.s.leafCount} undecided cells; ruled out by estimate ${(100 * d1.s.volumeShare.ruledOut.estimated).toFixed(2)}% vs ${(100 * d2.s.volumeShare.ruledOut.estimated).toFixed(2)}%`);
+
+    // ── 2. budgets, cancel, progress, responsiveness ──
+    { const b = make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const big = analyse().an;
+    await say('budgets, cancel, progress');
+    let r = await X.searchSurface(big, { thinnest: 0.01, maxLeaves: 1000 });
+    check(r.status === 'incomplete' && /undecided cells/.test(r.reason) && r.volumeShare.unexplored > 0, 'The cap on undecided cells stops the search and says so', `${r.status}: ${r.reason}; ${(100 * r.volumeShare.unexplored).toFixed(0)}% of the region unexplored`);
+    r = await X.searchSurface(big, { thinnest: 0.01, maxMs: 150 });
+    check(r.status === 'incomplete' && /time limit/.test(r.reason), 'The time limit stops the search and says so', `${r.status}: ${r.reason} after ${Math.round(r.elapsedMs)} ms`);
+    let cancelFlag = false;
+    r = await X.searchSurface(big, { thinnest: 0.01, onProgress: () => { cancelFlag = true; }, shouldCancel: () => cancelFlag });
+    check(r.status === 'cancelled', 'Cancel stops the search quickly', `${r.status} after ${Math.round(r.elapsedMs)} ms`);
+    const fractions = [];
+    const gaps = []; let lastT = performance.now(), raf = 0;
+    const loop = () => { const n = performance.now(); gaps.push(n - lastT); lastT = n; raf = requestAnimationFrame(loop); };
+    loop();
+    r = await X.searchSurface(big, { thinnest: 0.03, onProgress: (p) => fractions.push(p.fraction) });
+    cancelAnimationFrame(raf);
+    const monotone = fractions.every((f, i) => i === 0 || f >= fractions[i - 1] - 1e-12);
+    check(r.status === 'completed' && fractions.length >= 3 && monotone && fractions[fractions.length - 1] === 1, 'Progress is reported repeatedly, never goes backwards, and ends at 100%', `${fractions.length} reports, ${r.leafCount} undecided cells in ${Math.round(r.elapsedMs)} ms`);
+    const maxGap = Math.max(...gaps.slice(1));
+    check(maxGap < 150, 'The page stays responsive during a search (longest pause between frames under 150 ms)', `longest pause ${Math.round(maxGap)} ms over ${gaps.length} frames`);
+
+    // ── 3. the snapshot ──
+    await say('snapshot');
+    const buildNoise = () => { const b = make(); const s = b.add('sphere', { radius: 1.2 }); const n = b.add('noiseDisplaceNode', { amplitude: 0.2, frequency: 3, animated: 'yes', speed: 0.4, useMaskFromInput: 'no' }); b.link(s, 'sdf', n, 'sdf'); b.send(n, 'result'); return s; };
+    const sphereNode = buildNoise(); ev.invalidate(); ev.setTime(0.5);
+    const A = analyse(0.5), runA = await X.searchSurface(A.an, { thinnest: 0.05 });
+    const B = analyse(0.5);
+    const timer = setInterval(() => { ev.setTime(Math.random() * 5); ev.invalidate(); graph.updateNodeParam(sphereNode.id, 'radius', 0.4 + Math.random()); }, 15);
+    const runB = await X.searchSurface(B.an, { thinnest: 0.05 });
+    clearInterval(timer);
+    let same = runA.leafCount === runB.leafCount;
+    for (let n = 0; same && n < runA.leaves.length; n++) if (runA.leaves[n] !== runB.leaves[n]) same = false;
+    check(same && B.an.time === 0.5, 'A search on a snapshot is not disturbed by the live scene changing time and being edited meanwhile', `${runA.leafCount} undecided cells in both runs, time ${B.an.time}`);
+    graph.updateNodeParam(sphereNode.id, 'radius', 1.2); ev.setTime(0.5); ev.invalidate();
+    const C = analyse(0.5), D = analyse(2.5);
+    const sa = await X.searchSurface(C.an, { thinnest: 0.1 }), sb = await X.searchSurface(D.an, { thinnest: 0.1 });
+    check(C.an.time === 0.5 && D.an.time === 2.5 && sa.leafCount > 0 && sb.leafCount > 0, 'Snapshots at different times each report their own time and find their own surface', `${sa.leafCount} cells at 0.5, ${sb.leafCount} at 2.5`);
+
+    // ── 4. the pre-flight estimate ──
+    await say('estimate');
+    { const b = make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const E = analyse().an;
+    const est = await X.estimateExport(E, { thinnest: 0.05 });
+    const fine = await X.searchSurface(E, { thinnest: 0.05 });
+    const actual = X.surfaceCellsOf(E, fine).surfaceLeaves.length;
+    const ratio = est.surfaceCells / actual;
+    check(est.ok && ratio > 0.6 && ratio < 1.6, 'The estimate of surface cells is close to the real count (within 40%)', `estimated ${Math.round(est.surfaceCells)}, real ${actual}, ratio ${ratio.toFixed(2)}; probe ${est.probeFactor}x coarser; ${Math.round(est.triangles)} triangles, about ${est.seconds.toFixed(1)} s, ${est.memoryMB.toFixed(0)} MB`);
+    const e1 = await X.estimateExport(E, { thinnest: 0.2 }), e2 = await X.estimateExport(E, { thinnest: 0.1 });
+    const growth = e2.triangles / e1.triangles;
+    check(growth > 3 && growth < 5, 'Halving the thinnest feature multiplies the estimated triangles by about 4', `x${growth.toFixed(2)}`);
+    const tight = await X.estimateExport(E, { thinnest: 0.05, triangleCap: 3000 });
+    const fits = await X.estimateExport(E, { thinnest: tight.suggestedThinnest, triangleCap: 3000 });
+    check(tight.fitsCap === false && tight.suggestedThinnest > 0.05 && fits.triangles <= 3000 * 1.5, 'When the estimate does not fit the cap, it says so and suggests a setting that does', `needs ${Math.round(tight.triangles)} triangles (cap 3000); suggested thinnest ${tight.suggestedThinnest.toFixed(3)} gives ${Math.round(fits.triangles)}`);
+
+    // ── 5. suspicious spots ──
+    await say('suspicious spots');
+    const sus = async (build, thinnest = 0.2) => { build(make()); ev.invalidate(); const { an } = analyse(); const s = await X.searchSurface(an, { thinnest }); return { s, f: X.findSuspicious(an, s) }; };
+    const smooth = [];
+    for (const [name, build] of SCENES.slice(0, 7)) { const r2 = await sus(build); smooth.push(`${name}: ${r2.f.cells}`); }
+    check(smooth.every(x => /: 0$/.test(x)), 'No false alarms on seven ordinary shapes (sphere, box, torus, blends, twist, bend)', smooth.join('; '));
+    let q = await sus((b) => b.send(BOX(b, 3, 3, 0.3, { posZ: 0.05 })));
+    check(q.f.cells === 0, 'A plate thicker than the thinnest feature is simply found (nothing suspicious)', `${q.f.surfaceCells} surface cells, ${q.f.cells} suspicious`);
+    q = await sus((b) => b.send(BOX(b, 3, 3, 0.06, { posZ: 0.05 })));
+    check(q.f.hiddenCells > 0 && q.f.spotCount >= 1, 'A thin plate hiding between the grid corners is flagged (hidden)', `${q.f.hiddenCells} hidden cells in ${q.f.spotCount} spot(s)`);
+    q = await sus((b) => b.send(BOX(b, 3, 3, 0.04, { posZ: 0.075 })));
+    check(q.f.isolatedCells > 0 && q.f.spotCount >= 1, 'A thinner plate that even the cell centres miss is flagged (isolated)', `${q.f.isolatedCells} isolated cells in ${q.f.spotCount} spot(s)`);
+    q = await sus((b) => { const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(BOX(b, 2.025, 2, 2, { posX: -0.9875 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 2, 2, 2, { posX: 1.075 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); });
+    check(q.f.hiddenCells > 0 && q.f.spotCount >= 1, 'A hairline gap between two blocks, hiding between the grid corners, is flagged', `${q.f.hiddenCells} hidden cells in ${q.f.spotCount} spot(s)`);
+    q = await sus((b) => b.send(b.add('sphere', { radius: 0.045 }, { posX: 1.025, posY: 1.05, posZ: 1.0 })));
+    check(q.f.cells > 0 && q.f.spotCount >= 1 && q.s.leafCount > 0, 'A tiny sphere hiding between every sample is kept as undecided and flagged', `${q.s.leafCount} undecided cells, ${q.f.cells} flagged in ${q.f.spotCount} spot(s)`);
+    q = await sus((b) => { const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(BOX(b, 0.6, 3, 3, { posX: -1.5 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 0.03, 2, 2, { posX: -1.12 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); });
+    info(`known limit, a thin fin next to a wall: ${q.f.cells} cells flagged (${q.f.cells === 0 ? 'NOT caught, as expected; the second-opinion check in B4 is meant to catch this' : 'caught'})`);
+
+    // ── 6. the spot-check can fire ──
+    await say('the spot-check can fire');
+    { const b = make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const honest = analyse().an;
+    const bigLie = (label) => ({ ...honest, bound: (ball) => (ball.r > 0.5 ? { lo: -1, hi: 1, label } : { lo: 0.5, hi: 1, label }) });   // claims "all above zero" for every small box, solid or not
+    const optimistic = { ...honest, bound: (ball) => { const b = honest.bound(ball); return { lo: b.lo + 0.5 * ball.r, hi: b.hi, label: b.label }; } };   // the honest answer, but half a radius too optimistic
+    r = await X.searchSurface(bigLie('proven'), { thinnest: 0.2 });
+    check(r.status === 'incomplete' && r.verification.proven.violations > 0 && /PROVEN/.test(r.reason), 'A deliberately false "proven" claim is caught by the spot-check, and the search stops calling itself complete', `${r.status}: ${r.reason}; ${r.verification.proven.violations} violations`);
+    r = await X.searchSurface(bigLie('estimated'), { thinnest: 0.2 });
+    check(r.verification.estimated.violations > 0 && r.label === 'notGuaranteed', 'A deliberately false "estimated" claim is caught, and the label drops to "not guaranteed"', `label ${r.label}; ${r.verification.estimated.violations} violations`);
+    r = await X.searchSurface(optimistic, { thinnest: 0.2 });
+    check(r.status === 'incomplete' && r.verification.proven.violations > 0, 'A claim that is only slightly too optimistic (half a radius) is also caught by the near-miss spot-check', `${r.status}; ${r.verification.proven.violations} violations`);
+
+    // ── 7. does the surface touch the edge of the region? ──
+    await say('region contact');
+    const contactOf = async (build) => { build(make()); ev.invalidate(); const { an } = analyse(); const s = await X.searchSurface(an, { thinnest: 0.2 }); return { s, c: X.regionContact(an, s) }; };
+    let ct = await contactOf((b) => b.send(b.add('sphere', { radius: 1.2 })));
+    check(!ct.c.touching, 'A sphere well inside the region does not touch its edge');
+    ct = await contactOf((b) => b.send(b.add('sphere', { radius: 2.0 }, { posX: 0.8 })));
+    check(ct.c.touching && ct.c.faces.includes('x max'), 'A sphere that runs off one side is reported, with the face', `${ct.c.cells} cells on: ${ct.c.faces.join(', ')}`);
+    ct = await contactOf((b) => b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })));
+    check(ct.c.touching && ct.c.faces.length >= 2, 'An infinite plane is reported as reaching several faces of the region', `${ct.c.cells} cells on: ${ct.c.faces.join(', ')}`);
+    ct = await contactOf((b) => b.send(b.add('sphere', { radius: 4.5 })));
+    check(ct.s.leafCount === 0 && !ct.c.touching, 'A region lying entirely inside a solid finds no surface (the report must say "nothing to export")', `${ct.s.leafCount} undecided cells`);
+    ct = await contactOf((b) => b.send(b.add('sphere', { radius: 0.5 }, { posX: 10 })));
+    check(ct.s.leafCount === 0 && !ct.c.touching, 'A region with nothing in it also finds no surface', `${ct.s.leafCount} undecided cells`);
+
+    // ── 8. the default for the thinnest feature ──
+    await say('default thinnest feature');
+    { const b = make(); b.send(b.add('sphere', { radius: 1 })); ev.invalidate(); }
+    let sn = analyse(0, null), sg = X.suggestThinnest(sn.an, sn.snap.graph);
+    check(Math.abs(sg.thinnest - 0.001 * diagOf(sn.an.region)) < 1e-12, 'Without an import the default is 0.1% of the region\'s diagonal', `${sg.thinnest.toFixed(4)} of diagonal ${diagOf(sn.an.region).toFixed(2)} (${sg.basis})`);
+    const toBinary = (tris) => { const buf = new ArrayBuffer(84 + 50 * tris.length), dv = new DataView(buf); dv.setUint32(80, tris.length, true); let off = 84; tris.forEach(t => { off += 12; t.forEach(x => { dv.setFloat32(off, x, true); off += 4; }); off += 2; }); return buf; };
+    const V = [[0, 0, 0], [3, 0, 0], [0.5, 2.0, 0.4], [1.0, 0.6, 2.5]].map(([x, y, z]) => [x + 10, y - 7, z + 4]);
+    const tetra = toBinary([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(f => [...V[f[0]], ...V[f[1]], ...V[f[2]]]));
+    make(); const imp = await API.importSTLAsNode(tetra, { name: 'sx-tetra.stl', upAxis: 'Z' });
+    ev.invalidate();
+    sn = analyse(0, null); sg = X.suggestThinnest(sn.an, sn.snap.graph);
+    const dImp = diagOf(sn.an.region);
+    check(imp.ok && Math.abs(sg.thinnest - 0.01 * dImp) < 1e-9 && /imported mesh/.test(sg.basis), 'With a coarse import (4 big triangles) the default is capped at 1% of the diagonal and says why', `${sg.thinnest.toFixed(4)} of diagonal ${dImp.toFixed(2)} (${sg.basis})`);
+    const none = X.suggestThinnest(sn.an, new graph.constructor());
+    check(Math.abs(none.thinnest - 0.001 * dImp) < 1e-12, 'A scene graph with no import gives the plain default again');
+
+    // ── 9. your file ──
+    if (file) {
+      await say('your file');
+      try {
+        const bytes = await file.arrayBuffer();
+        make();
+        const imp2 = await API.importSTLAsNode(bytes, { name: file.name, upAxis: 'Z' });
+        ev.invalidate();
+        check(imp2.ok, 'Your file imports');
+        if (imp2.ok) {
+          const id = imp2.node.params.assetId, a0 = API.listAssets().find(x => x.id === id), t = imp2.node.transform, sc = t.scale ?? 1, bb = a0.bounds;
+          const wmin = [t.posX + sc * bb.min[0], t.posY + sc * bb.min[1], t.posZ + sc * bb.min[2]];
+          const wmax = [t.posX + sc * bb.max[0], t.posY + sc * bb.max[1], t.posZ + sc * bb.max[2]];
+
+          await say('your file: the search at the suggested setting');
+          const full = analyse(0, null), sg2 = X.suggestThinnest(full.an, full.snap.graph);
+          const pre = await X.estimateExport(full.an, { thinnest: sg2.thinnest });
+          info(`your file: suggested thinnest feature ${sg2.thinnest.toFixed(4)} (${sg2.basis}); estimate: ${pre.ok ? `${Math.round(pre.triangles)} triangles, about ${pre.seconds.toFixed(0)} s, ${pre.memoryMB.toFixed(0)} MB, ${pre.fitsCap ? 'fits' : 'does NOT fit'} the 5 million cap` : 'could not be estimated'}`);
+          const run = await X.searchSurface(full.an, { thinnest: sg2.thinnest, maxMs: o.fileSearchMs, maxLeaves: 3000000 });
+          const vv = run.verification;
+          check(run.label === 'proven' && vv.proven.violations === 0 && (run.status === 'completed' || !!run.reason),
+            'Your file: the search at the suggested thinnest feature completes (or says exactly why not), with no proof contradicted',
+            `${run.status}${run.reason ? ' (' + run.reason + ')' : ''}: ${run.leafCount} undecided cells, ${run.calls} bound calls, ${Math.round(run.elapsedMs)} ms; spot-check ${vv.proven.points} points, ${vv.proven.violations} violations`);
+
+          await say('your file: completeness against brute force');
+          const hh = 0.05, pad = 0.15;
+          const reg = { min: wmin.map(v => v - pad) };
+          reg.max = reg.min.map((m, k) => m + Math.ceil((wmax[k] - wmin[k] + 2 * pad) / hh) * hh);
+          const tightA = analyse(0, reg);
+          const s2 = await X.searchSurface(tightA.an, { thinnest: 2 * hh });
+          const lost = lostCells(tightA.an, s2);
+          check(s2.status === 'completed' && lost.missing === 0 && s2.verification.proven.violations === 0,
+            'Your file: no surface cell lost, compared with brute force around the model (cells of 0.05)',
+            `${lost.total} surface cells, ${s2.leafCount} undecided cells kept (${lost.total ? (s2.leafCount / lost.total).toFixed(1) : '-'}x), ${lost.missing} lost, ${Math.round(s2.elapsedMs)} ms`);
+          const ct2 = X.regionContact(tightA.an, s2);
+          check(!ct2.touching, 'Your file: the model does not touch the edge of its export region (with a margin around it)', ct2.touching ? `touches: ${ct2.faces.join(', ')}` : '');
+        }
+      } catch (e) { check(false, 'Your file: the part of the test that uses it', `crashed: ${e.message}`); origConsoleError.call(console, e); }
+    }
+  } finally {
+    banner.remove();
+    try { graph.clear(); graph.deserialize(savedGraph); ev.setTime(savedTime); ev.invalidate(); sm._refreshView(); } catch (e) { origConsoleError.call(console, 'Could not restore the scene:', e.message); }
+    try { API.listAssets().forEach(a => { if (!savedAssets.has(a.id)) API.removeAsset(a.id); }); } catch (e) { /* ignore */ }
+    window.removeEventListener('error', onWinErr);
+    console.error = origConsoleError;
+    console.log = quiet.log; console.info = quiet.info; console.debug = quiet.debug; console.trace = quiet.trace;
+  }
+  check(pageErrors.length === 0, `No console errors or uncaught exceptions during the run${pageErrors.length ? ': ' + pageErrors.slice(0, 3).join(' | ') : ''}`);
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== isolineSearchTest: ${passed}/${results.length} passed ===`);
+  return { passed, total: results.length };
+};
+
+
+window.isolineMeshTest = async function (opts = {}) {
+  const o = { noFile: false, fileMaxMs: 900000, ...opts };
+  let file = o.lampFile || null;
+  if (!o.noFile && !o.lampFile) {
+    file = await new Promise((resolve) => {
+      const i = document.createElement('input');
+      i.type = 'file'; i.accept = '.stl';
+      i.onchange = () => resolve(i.files[0] || null);
+      i.oncancel = () => resolve(null);
+      i.click();
+    });
+  }
+
+  const sm = window._sceneManager, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport;
+  const X = API && API.extraction;
+  if (!X || !X.buildMesh || !X.checkMesh || !X.meshToSTL || !X.cappedAnalysis) { console.error('Apply the edits and reload the page (window._isolineImport.extraction.buildMesh is missing).'); return; }
+
+  const LOG = console.log.bind(console);
+  const quiet = { log: console.log, info: console.info, debug: console.debug, trace: console.trace };
+  const origConsoleError = console.error;
+  const pageErrors = [];
+  console.log = console.info = console.debug = console.trace = () => {};
+  console.error = (...a) => { pageErrors.push(a.map(String).join(' ').slice(0, 300)); origConsoleError.apply(console, a); };
+  const onWinErr = (e) => pageErrors.push(String(e.message || e).slice(0, 300));
+  window.addEventListener('error', onWinErr);
+
+  const results = [];
+  const check = (ok, label, detail = '') => {
+    results.push({ label, pass: !!ok });
+    const d = String(detail);
+    LOG(`${ok ? '✅' : '❌'} ${label}${d ? ' — ' + (d.length > 1200 ? d.slice(0, 1200) + ' …(cut)' : d) : ''}`);
+  };
+  const info = (msg) => LOG(`ℹ️ ${msg}`);
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const banner = document.createElement('div');
+  banner.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:100000;max-width:640px;padding:10px 14px;background:rgba(20,20,30,0.93);color:#fff;font:13px/1.45 system-ui,sans-serif;border:1px solid #999;border-radius:6px;pointer-events:none';
+  document.body.appendChild(banner);
+  const say = async (t) => { banner.textContent = `Testing: ${t}`; await sleep(0); };
+  const heapNow = () => (performance.memory ? performance.memory.usedJSHeapSize / 1048576 : null);
+
+  const savedGraph = graph.serialize(), savedTime = ev._time, savedAssets = new Set(API.listAssets().map(a => a.id));
+  const REGION = { min: [-2.2, -2.2, -2.2], max: [2.2, 2.2, 2.2] };
+
+  const make = () => {
+    graph.clear(); ev.invalidate();
+    const out = sm._ensureOutputNode();
+    return {
+      out,
+      add: (type, params = {}, tf = null) => graph.addNode(type, params, { x: 0, y: 0 }, null, tf),
+      link: (from, fromPort, to, toPort) => graph.addEdge(from.id, fromPort, to.id, toPort),
+      send: (n, port = 'sdf') => graph.addEdge(n.id, port, out.id, 'sdf'),
+    };
+  };
+  const analyse = (time = 0, region = REGION) => {
+    const snap = X.makeSnapshot(graph, { time });
+    return { snap, an: X.analyzeField(snap.graph, snap.evaluator, { time, region: region || undefined }) };
+  };
+  const BOX = (b, w, h, d, tf) => b.add('box', { width: w, height: h, depth: d, cornerRounding: 0 }, tf);
+  const pct = (x) => `${(100 * x).toFixed(1)}%`;
+  const genusOf = (c) => JSON.stringify(c.components.map(x => x.genus).sort((a, b) => a - b));
+
+  // the whole pipeline: cap, search, build (keeping the mesh from before any merging), check both
+  const pipeline = async (build, thinnest, region = REGION) => {
+    build(make()); ev.invalidate();
+    const { an } = analyse(0, region);
+    const capped = X.cappedAnalysis(an, { inset: 0.25 * thinnest });
+    const search = await X.searchSurface(capped, { thinnest });
+    const built = await X.buildMesh(capped, search, { keepUnwelded: true });
+    const chk = X.checkMesh(capped, built.mesh, { h: search.h });
+    const chkBefore = built.mesh.indicesBeforeWeld ? X.checkMesh(capped, { positions: built.mesh.positions, indices: built.mesh.indicesBeforeWeld }, { h: search.h }) : chk;
+    return { an, capped, search, built, chk, chkBefore };
+  };
+  const mcVolume = (an, region, N, seed) => {
+    let s = (seed >>> 0) || 1; const rng = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    let inside = 0;
+    for (let i = 0; i < N; i++) if (an.field({ x: region.min[0] + rng() * (region.max[0] - region.min[0]), y: region.min[1] + rng() * (region.max[1] - region.min[1]), z: region.min[2] + rng() * (region.max[2] - region.min[2]) }) < 0) inside++;
+    const box = (region.max[0] - region.min[0]) * (region.max[1] - region.min[1]) * (region.max[2] - region.min[2]), frac = inside / N;
+    return { volume: box * frac, sigma: box * Math.sqrt(frac * (1 - frac) / N) };
+  };
+  // does merging at grid points keep the surface exactly as it was (same parts, same genus, same volume, no pinched vertex)?
+  const sameTopology = (c, cb) => {
+    const why = [];
+    if (cb !== c) {
+      if (!cb.closed) why.push(`the mesh before merging was not closed (${cb.edges.boundary} open edges, of which ${cb.edges.boundaryZeroLength ?? '?'} run between coincident vertices; ${cb.edges.nonManifold} three-way, ${cb.edges.inconsistent} inconsistent; first open edges: ${JSON.stringify(cb.edges.boundaryExamples || [])})`);
+      if (cb.componentCount !== c.componentCount) why.push(`parts: ${cb.componentCount} before merging, ${c.componentCount} after`);
+      if (genusOf(cb) !== genusOf(c)) why.push(`genus differs before and after merging: ${genusOf(cb).slice(0, 120)} then ${genusOf(c).slice(0, 120)}`);
+      if (Math.abs(cb.volume - c.volume) > 1e-9 * Math.max(1, Math.abs(c.volume))) why.push(`volume: ${cb.volume} before merging, ${c.volume} after`);
+      if (!cb.vertexManifold.checked || cb.vertexManifold.bad > 0) why.push(`${cb.vertexManifold.bad} pinched vertices BEFORE merging`);
+    }
+    if (!c.vertexManifold.checked || c.vertexManifold.bad > 0) why.push(`${c.vertexManifold.bad} pinched vertices ${JSON.stringify(c.vertexManifold.examples)}`);
+    if (c.components.some(x => x.closed && (!Number.isInteger(x.genus) || x.genus < 0))) why.push('a part has a genus that is not a whole number of at least 0');
+    return why;
+  };
+  const judge = (p, exp) => {
+    const c = p.chk, st = p.built.stats, h = p.search.h, why = [];
+    if (p.built.status !== 'completed') why.push(`build ${p.built.status}: ${p.built.reason}`);
+    if (!c.closed) why.push(`not closed (${c.edges.boundary} open, ${c.edges.nonManifold} three-way, ${c.edges.inconsistent} inconsistent edges)`);
+    why.push(...sameTopology(c, p.chkBefore));
+    if (st.droppedTriangles > 0) why.push(`${st.droppedTriangles} triangles were dropped while building (none may be)`);
+    if (c.orientation.wrong > 0) why.push(`${c.orientation.wrong} of ${c.orientation.sampled} sampled triangles face clearly the wrong way ${JSON.stringify(c.orientation.examples)}`);
+    if (exp.parts !== undefined && c.componentCount !== exp.parts) why.push(`${c.componentCount} parts, expected ${exp.parts}`);
+    if (exp.genus && genusOf(c) !== JSON.stringify(exp.genus)) why.push(`genus ${genusOf(c)}, expected ${JSON.stringify(exp.genus)}`);
+    if (exp.cavities !== undefined && c.components.filter(x => x.volume < 0).length !== exp.cavities) why.push(`${c.components.filter(x => x.volume < 0).length} cavities, expected ${exp.cavities}`);
+    let want = exp.volume, tolV = exp.tol ?? 0.015, extra = 0;
+    if (exp.mc) { const m = mcVolume(p.an, p.capped.cutRegion, 60000, 4242); want = m.volume; extra = 3 * m.sigma; tolV = 0.02; }
+    if (want !== undefined) { const diff = Math.abs(c.volume - want); if (diff > tolV * want + extra) why.push(`volume ${c.volume.toFixed(3)} vs ${want.toFixed(3)} (off by ${pct(diff / want)})`); }
+    if (exp.weldRefused && !(st.weld && st.weld.refused > 0)) why.push('the weld did not refuse the merge at the single point where the two parts touch');
+    if (st.unconverged > 0) why.push(`${st.unconverged} vertices did not converge onto the surface (${st.jumpEdges} at a jump of the field); first: ${JSON.stringify(st.suspects[0])}`);
+    if (st.maxVertexResidual > 1.0001 * st.snapTolerance && st.unconverged === 0) why.push(`vertex residual ${st.maxVertexResidual.toExponential(2)} is above the tolerance ${st.snapTolerance.toExponential(2)}`);
+    if (c.hugging && c.hugging.max > h) why.push(`a triangle middle strays ${c.hugging.max.toFixed(4)} from the surface (limit ${h}); worst: ${JSON.stringify(c.hugging.worst)}`);
+    if (c.degenerate > 0.02 * c.triangles) why.push(`${c.degenerate} of ${c.triangles} triangles have no area (more than 2%)`);
+    const detail = `${c.triangles} triangles, ${c.usedVertices} vertices, ${c.componentCount} part(s) genus ${genusOf(c)}, volume ${c.volume.toFixed(3)}${want !== undefined ? ` (expected ${want.toFixed(3)})` : ''}, ` +
+      `residual ${st.maxVertexResidual.toExponential(1)} (${st.unconverged} not converged), merging at grid points: ${st.weld ? `${st.weld.merged} merged, ${st.weld.refused} refused, ${st.weld.removedTriangles} triangles dropped (before merging: ${p.chkBefore.triangles} triangles, ${p.chkBefore.degenerate} with no area, closed: ${p.chkBefore.closed})` : 'none'}, ` +
+      `triangle middles stray at most ${c.hugging ? c.hugging.max.toFixed(4) : '-'} (limit ${h}), normals median ${c.normals ? c.normals.medianDeg.toFixed(1) : '-'}° max ${c.normals ? c.normals.maxDeg.toFixed(0) : '-'}°, ` +
+      `${c.degenerate} zero-area, ${c.slivers} sliver and ${c.orientation.smallReversed} tiny reversed triangles, ${Math.round(st.elapsedMs)} ms to build`;
+    return { ok: why.length === 0, why, detail };
+  };
+
+  const done = {};
+  try {
+    // ── 1. known answers (each is also checked before any merging: the topology must be identical) ──
+    const SCENES = [
+      ['sphere', (b) => b.send(b.add('sphere', { radius: 1.2 }, { posX: 0.3, posY: -0.2 })), 0.1, { parts: 1, genus: [0], volume: 4 / 3 * Math.PI * 1.2 ** 3 }],
+      ['torus (one hole through it)', (b) => b.send(b.add('torus', { majorRadius: 1.4, minorRadius: 0.45 })), 0.1, { parts: 1, genus: [1], volume: 2 * Math.PI ** 2 * 1.4 * 0.45 ** 2 }],
+      ['two separate spheres', (b) => { const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 0.8 }, { posX: -1.1 }), 'sdf', n, 'sdfA'); b.link(b.add('sphere', { radius: 0.8 }, { posX: 1.1 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 0.1, { parts: 2, genus: [0, 0], volume: 2 * 4 / 3 * Math.PI * 0.8 ** 3 }],
+      ['hollow sphere (a shell inside a shell)', (b) => { const n = b.add('rDifference', { smoothness: 0, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.5 }), 'sdf', n, 'sdfA'); b.link(b.add('sphere', { radius: 1.0 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 0.1, { parts: 2, genus: [0, 0], cavities: 1, volume: 4 / 3 * Math.PI * (1.5 ** 3 - 1.0 ** 3) }],
+      ['box with sharp edges (its faces lie exactly on grid planes)', (b) => b.send(BOX(b, 2, 1.4, 1.8, null)), 0.1, { parts: 1, genus: [0], volume: 2 * 1.4 * 1.8, tol: 0.02 }],
+      ['two boxes touching at exactly one corner point (they must stay two parts)', (b) => { const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(BOX(b, 1, 1, 1, { posX: -0.5, posY: -0.5, posZ: -0.5 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 1, 1, 1, { posX: 0.5, posY: 0.5, posZ: 0.5 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 0.1, { parts: 2, genus: [0, 0], volume: 2, tol: 0.02, weldRefused: true }],
+      ['smooth union of a sphere and a box', (b) => { const n = b.add('rUnion', { smoothness: 8, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.1 }, { posX: 0.4 }), 'sdf', n, 'sdfA'); b.link(BOX(b, 1.6, 1.2, 1.4, { posX: -0.5, rotateZ: 0.4 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, 0.1, { parts: 1, genus: [0] }],
+      ['twisted box', (b) => { const n = b.add('twistNode', { strength: 0.9 }); b.link(BOX(b, 1.2, 3, 1.2, { posX: 0.4 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 0.1, { parts: 1, genus: [0] }],
+      ['gently noisy sphere (slope bound 0.83: it cannot split)', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.04, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 0.1, { parts: 1, genus: [0] }],
+      ['strongly noisy sphere (it may really pinch off islands)', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.15, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, 0.1, {}],
+      ['tilted plane, cut and closed at the region', (b) => b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })), 0.1, { parts: 1, genus: [0], mc: true }],
+      ['uncapped cylinder (infinite), cut and closed', (b) => b.send(b.add('cylinder', { radius: 0.8, height: 2, capped: 'no', cornerRounding: 0 }, { rotateX: 0.4 })), 0.1, { parts: 1, genus: [0], mc: true }],
+      ['sphere running off one side, cut and closed', (b) => b.send(b.add('sphere', { radius: 2.0 }, { posX: 0.8 })), 0.1, { parts: 1, genus: [0], mc: true }],
+    ];
+    for (const [name, build, thinnest, exp] of SCENES) {
+      await say(`known answer: ${name}`);
+      try {
+        const p = await pipeline(build, thinnest);
+        done[name] = p;
+        const v = judge(p, exp);
+        check(v.ok, `Mesh of: ${name}`, v.ok ? v.detail : v.why.join('; ') + ' | ' + v.detail);
+        if (/strongly noisy/.test(name)) info(`the strongly noisy sphere has ${p.chk.componentCount} part(s) (${p.chkBefore.componentCount} before merging): volumes ${JSON.stringify(p.chk.components.map(x => Number(x.volume.toFixed(4))).slice(0, 8))}`);
+      } catch (e) { check(false, `Mesh of: ${name}`, `crashed: ${e.message}`); origConsoleError.call(console, e); }
+    }
+    const boxRun = done['box with sharp edges (its faces lie exactly on grid planes)'];
+    check(!!boxRun && boxRun.chk.degenerate <= 0.01 * boxRun.chk.triangles && boxRun.chk.manifold, 'A box whose faces lie exactly on grid planes has (almost) no zero-area triangles and is a proper surface',
+      boxRun ? `${boxRun.chk.degenerate} zero-area of ${boxRun.chk.triangles} triangles (${boxRun.chkBefore.degenerate} of ${boxRun.chkBefore.triangles} before merging); ${boxRun.built.stats.weld ? boxRun.built.stats.weld.merged + ' groups merged, ' + boxRun.built.stats.weld.refused + ' refused' : ''}` : 'the scene did not run');
+
+    // ── 1b. a surface a hair inside a grid point, beside a block the old search used to skip ──
+    // The plane's normal points along a cube's diagonal and the plane passes 1e-5 from a grid point (inside the builder's snapping tolerance).
+    // With the old rule (skip any block that is provably clear of the surface, with no margin) the block touching that point was skipped,
+    // while the builder still wanted to draw a few zero-size triangles there: open edges. The new rule (a margin) must leave the mesh closed.
+    for (const off of [1e-5, -1e-5]) {
+      const name = `plane ${off > 0 ? '+' : '-'}1e-5 away from a grid point (the old search rule could leave a hole beside it)`;
+      await say(name);
+      try {
+        const build = (b) => b.send(b.add('plane', { nx: 0.5773502691896258, ny: 0.5773502691896258, nz: 0.5773502691896258, offset: off }));
+        const p = await pipeline(build, 0.1);
+        const oldSearch = { ...(await X.searchSurface(p.capped, { thinnest: 0.1, margin: 0 })), margin: undefined };
+        const oldBuilt = await X.buildMesh(p.capped, oldSearch, { weld: false });
+        const oldChk = X.checkMesh(p.capped, oldBuilt.mesh, { h: p.search.h });
+        const topo = sameTopology(p.chk, p.chkBefore);
+        info(`${name}: new rule: ${p.chkBefore.edges.boundary} open edges before merging, ${p.built.stats.snappedPoints} grid points snapped onto the surface; OLD rule on the same scene: ${oldChk.edges.boundary} open edges (${oldChk.edges.boundaryZeroLength} between coincident vertices)${oldChk.edges.boundary > 0 ? ': the old defect is reproduced here, and the new rule cures it' : ': this scene did not trigger the old defect'}`);
+        check(p.chkBefore.closed && p.chk.closed && p.built.stats.droppedTriangles === 0 && topo.length === 0, `Mesh of: ${name}`,
+          topo.length ? topo.join('; ') : `${p.chk.triangles} triangles, closed before and after merging, ${p.built.stats.snappedPoints} grid points snapped onto the surface`);
+      } catch (e) { check(false, `Mesh of: ${name}`, `crashed: ${e.message}`); origConsoleError.call(console, e); }
+    }
+
+    // ── 2. the checkers must be able to fail ──
+    await say('the checker can fail');
+    const sp = done['sphere'];
+    if (sp) {
+      const ind = sp.built.mesh.indices, pos = sp.built.mesh.positions, T = ind.length / 3, h = sp.search.h;
+      const chk = (indices) => X.checkMesh(sp.capped, { positions: pos, indices }, { h });
+      const flipped = Uint32Array.from(ind); for (let t = 0; t < T; t++) { const x = flipped[3 * t + 1]; flipped[3 * t + 1] = flipped[3 * t + 2]; flipped[3 * t + 2] = x; }
+      const holed = ind.slice(3 * 20);
+      const doubled = new Uint32Array(ind.length + 3); doubled.set(ind); doubled.set(ind.subarray(0, 3), ind.length);
+      const turned = Uint32Array.from(ind); { const x = turned[1]; turned[1] = turned[2]; turned[2] = x; }
+      const cf = chk(flipped), ch = chk(holed), cd = chk(doubled), ct = chk(turned);
+      check(cf.volume < 0 && cf.orientation.wrong + cf.orientation.smallReversed >= 0.9 * cf.orientation.sampled, 'A mesh with every triangle turned inside out is caught (negative volume, reversed triangles)', `volume ${cf.volume.toFixed(2)}, ${cf.orientation.wrong} clearly and ${cf.orientation.smallReversed} slightly reversed of ${cf.orientation.sampled}`);
+      check(!ch.closed && ch.edges.boundary > 0, 'A mesh with 20 triangles removed is caught (open edges)', `${ch.edges.boundary} open edges`);
+      check(!cd.closed && cd.edges.nonManifold > 0, 'A mesh with one triangle duplicated is caught (an edge used three times)', `${cd.edges.nonManifold} three-way edges`);
+      check(!ct.closed && ct.edges.inconsistent > 0, 'A mesh with one triangle turned the wrong way is caught (inconsistent edges)', `${ct.edges.inconsistent} inconsistent edges`);
+    }
+    const tb = done['two boxes touching at exactly one corner point (they must stay two parts)'];
+    if (tb) {
+      const pos = tb.built.mesh.positions, ind = tb.built.mesh.indicesBeforeWeld, V = pos.length / 3;
+      let target = -1; const map = new Int32Array(V);
+      for (let v = 0; v < V; v++) { map[v] = v; if (Math.hypot(pos[3 * v], pos[3 * v + 1], pos[3 * v + 2]) < 1e-9) { if (target < 0) target = v; map[v] = target; } }
+      const out = []; for (let t = 0; t < ind.length; t += 3) { const a = map[ind[t]], b = map[ind[t + 1]], c = map[ind[t + 2]]; if (a !== b && b !== c && a !== c) out.push(a, b, c); }
+      const pinched = X.checkMesh(tb.capped, { positions: pos, indices: Uint32Array.from(out) }, { h: tb.search.h });
+      check(pinched.vertexManifold.bad > 0 && pinched.componentCount === 1 && tb.chk.componentCount === 2,
+        'A naive merge at the touching point (what the weld refuses to do) is detected: a pinched vertex, and the two parts fused into one', `${pinched.vertexManifold.bad} pinched vertex(es), ${pinched.componentCount} part(s), closed: ${pinched.closed}; the real mesh keeps ${tb.chk.componentCount} parts`);
+    }
+
+    // ── 3. a value that is not a number must stop the export ──
+    await say('non-finite values');
+    if (sp) {
+      const nanAn = { ...sp.capped, field: (p) => ((p.x > 1.0 && p.y > 0 && p.z > 0) ? NaN : sp.capped.field(p)) };
+      const nb = await X.buildMesh(nanAn, sp.search);
+      check(nb.status === 'failed' && /not a number/.test(nb.reason) && nb.complete === false && nb.failure && nb.failure.x > 1.0 - 1e-9 && nb.failure.y > -1e-9 && nb.failure.z > -1e-9,
+        'A value that is not a number stops the build and names the exact place (nothing is patched over)', `${nb.status}: ${nb.reason}`);
+    }
+
+    // ── 4. budgets, cancel, progress, repeatability ──
+    await say('budgets, cancel, progress');
+    const fine = await pipeline(SCENES[0][1], 0.03);
+    let r = await X.buildMesh(fine.capped, fine.search, { maxMs: 40 });
+    check(r.status === 'incomplete' && /time limit/.test(r.reason) && r.complete === false && r.mesh.triangleCount < fine.built.mesh.triangleCount, 'The time limit stops the build, says so, and the partial mesh is marked incomplete', `${r.status}: ${r.reason}; ${r.mesh.triangleCount} of ${fine.built.mesh.triangleCount} triangles`);
+    let flag = false;
+    r = await X.buildMesh(fine.capped, fine.search, { onProgress: () => { flag = true; }, shouldCancel: () => flag });
+    check(r.status === 'cancelled' && r.complete === false, 'Cancel stops the build', `${r.status} after ${Math.round(r.stats.elapsedMs)} ms, ${r.mesh.triangleCount} triangles`);
+    const fr = [];
+    r = await X.buildMesh(fine.capped, fine.search, { onProgress: (p) => fr.push(p.fraction) });
+    check(r.status === 'completed' && fr.length >= 3 && fr.every((f, i) => i === 0 || f >= fr[i - 1] - 1e-12) && fr[fr.length - 1] === 1, 'Progress is reported repeatedly, never goes backwards, and ends at 100%', `${fr.length} reports, ${r.mesh.triangleCount} triangles in ${Math.round(r.stats.elapsedMs)} ms`);
+    const again = await pipeline(SCENES[0][1], 0.1);
+    const A = done['sphere'].built.mesh, B = again.built.mesh;
+    let identical = A.positions.length === B.positions.length && A.indices.length === B.indices.length;
+    for (let i = 0; identical && i < A.positions.length; i++) if (A.positions[i] !== B.positions[i]) identical = false;
+    for (let i = 0; identical && i < A.indices.length; i++) if (A.indices[i] !== B.indices[i]) identical = false;
+    check(identical, 'The same scene built twice gives a bit-for-bit identical mesh', `${A.triangleCount} triangles each`);
+
+    // ── 5. the STL file ──
+    await say('STL writer');
+    if (sp) {
+      const mesh = sp.built.mesh, T = mesh.indices.length / 3, h = sp.search.h;
+      const buf = X.meshToSTL(mesh, { header: 'Isoline test t=0 fp=ab12cd34 region=-2.2..2.2' });
+      const dv = new DataView(buf);
+      let header = ''; for (let i = 0; i < 80 && dv.getUint8(i) !== 0; i++) header += String.fromCharCode(dv.getUint8(i));
+      check(buf.byteLength === 84 + 50 * T && dv.getUint32(80, true) === T && header.startsWith('Isoline test'), 'The STL file has the right size, triangle count and header', `${buf.byteLength} bytes, ${T} triangles, header "${header}"`);
+      let maxDiff = 0, bad = 0, checkedTris = 0;
+      for (let t = 0; t < T; t += Math.max(1, Math.floor(T / 300))) {
+        const off = 84 + 50 * t;
+        for (let m = 0; m < 3; m++) for (let k = 0; k < 3; k++) maxDiff = Math.max(maxDiff, Math.abs(dv.getFloat32(off + 12 + 12 * m + 4 * k, true) - Math.fround(mesh.positions[3 * mesh.indices[3 * t + m] + k])));
+        const n = [dv.getFloat32(off, true), dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true)];
+        const v = (m, k) => dv.getFloat32(off + 12 + 12 * m + 4 * k, true);
+        const u = [v(1, 0) - v(0, 0), v(1, 1) - v(0, 1), v(1, 2) - v(0, 2)], w = [v(2, 0) - v(0, 0), v(2, 1) - v(0, 1), v(2, 2) - v(0, 2)];
+        const c = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], cl = Math.hypot(...c);
+        if (0.5 * cl < 0.002 * h * h) continue;                       // a sliver: its winding normal is numerical noise
+        checkedTris++;
+        if (Math.abs(Math.hypot(...n) - 1) > 1e-5 || (n[0] * c[0] + n[1] * c[1] + n[2] * c[2]) / cl < 0.99) bad++;
+      }
+      check(maxDiff === 0 && bad === 0 && checkedTris > 100, 'Read back, every vertex equals its 32-bit value and every stored normal is a unit vector along the winding (slivers skipped)', `largest vertex difference ${maxDiff}; ${bad} of ${checkedTris} normals off`);
+      const solid = new Uint8Array(X.meshToSTL(mesh, { header: 'solid pretend' }), 0, 80);
+      check(String.fromCharCode(...solid.slice(0, 5)) !== 'solid', 'A header that starts with "solid" is changed so that no reader mistakes the file for ASCII STL');
+      await say('estimate against the real count');
+      const est = await X.estimateExport(sp.capped, { thinnest: 0.1 });
+      const real = sp.chk.triangles;
+      check(est.ok && est.triangles / real > 0.6 && est.triangles / real < 1.5 && real <= est.trianglesHigh, 'The estimate of the number of triangles is within 40% of the real count, and the real count lies inside the stated range', `estimated ${Math.round(est.triangles)} (range up to ${Math.round(est.trianglesHigh)}), real ${real} (${est.trianglesPerCell.toFixed(1)} triangles per surface cell, ${est.evalsPerCell.toFixed(1)} evaluations per cell)`);
+    }
+
+    // ── 6. an imported mesh: the source's own volume and surface are the answer ──
+    const toBinary = (tris) => { const buf = new ArrayBuffer(84 + 50 * tris.length), dv = new DataView(buf); dv.setUint32(80, tris.length, true); let off = 84; tris.forEach(t => { off += 12; t.forEach(x => { dv.setFloat32(off, x, true); off += 4; }); off += 2; }); return buf; };
+    const sourceInfo = (node) => {
+      const a = API.getAsset(node.params.assetId), m = a.geometry.mesh, t = node.transform, sc = t.scale ?? 1, P = m.positions, I = m.indices;
+      let vol = 0;
+      for (let i = 0; i < I.length; i += 3) { const a0 = I[i] * 3, b0 = I[i + 1] * 3, c0 = I[i + 2] * 3; vol += (P[a0] * (P[b0 + 1] * P[c0 + 2] - P[b0 + 2] * P[c0 + 1]) - P[a0 + 1] * (P[b0] * P[c0 + 2] - P[b0 + 2] * P[c0]) + P[a0 + 2] * (P[b0] * P[c0 + 1] - P[b0 + 1] * P[c0])) / 6; }
+      const T = I.length / 3, step = Math.max(1, Math.floor(T / 5000)), cents = [];
+      for (let i = 0; i < T; i += step) { const a0 = I[3 * i] * 3, b0 = I[3 * i + 1] * 3, c0 = I[3 * i + 2] * 3; for (let k = 0; k < 3; k++) cents.push(sc * (P[a0 + k] + P[b0 + k] + P[c0 + k]) / 3 + [t.posX, t.posY, t.posZ][k]); }
+      const turned = (t.rotateX || 0) !== 0 || (t.rotateY || 0) !== 0 || (t.rotateZ || 0) !== 0;
+      return { volume: Math.abs(vol) * sc ** 3, centroids: cents, turned, triangles: T };
+    };
+    // every sampled source triangle must have an exported triangle close by (nothing of the surface is missing)
+    const reverseCheck = (mesh, src, h) => {
+      const cell = 3 * h, grid = new Map(), P = mesh.positions, I = mesh.indices, T = I.length / 3;
+      const key = (ix, iy, iz) => (ix + 5000) * 100000000 + (iy + 5000) * 10000 + (iz + 5000);
+      for (let t = 0; t < T; t++) {
+        const a = I[3 * t] * 3, b = I[3 * t + 1] * 3, c = I[3 * t + 2] * 3;
+        const x = (P[a] + P[b] + P[c]) / 3, y = (P[a + 1] + P[b + 1] + P[c + 1]) / 3, z = (P[a + 2] + P[b + 2] + P[c + 2]) / 3;
+        const kk = key(Math.floor(x / cell), Math.floor(y / cell), Math.floor(z / cell));
+        let arr = grid.get(kk); if (!arr) { arr = []; grid.set(kk, arr); }
+        arr.push(x, y, z);
+      }
+      let n = 0, far = 0, max = 0;
+      for (let i = 0; i < src.centroids.length; i += 3) {
+        const x = src.centroids[i], y = src.centroids[i + 1], z = src.centroids[i + 2], ix = Math.floor(x / cell), iy = Math.floor(y / cell), iz = Math.floor(z / cell);
+        let best = Infinity;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+          const arr = grid.get(key(ix + dx, iy + dy, iz + dz)); if (!arr) continue;
+          for (let j = 0; j < arr.length; j += 3) best = Math.min(best, Math.hypot(arr[j] - x, arr[j + 1] - y, arr[j + 2] - z));
+        }
+        n++; if (best > 2 * h) far++; if (Number.isFinite(best)) max = Math.max(max, best); else max = Infinity;
+      }
+      return { n, far, max };
+    };
+    const importedCase = async (label, bytes, name, thinnestOverride, maxSearchMs, volTol) => {
+      make(); const imp = await API.importSTLAsNode(bytes, { name, upAxis: 'Z' }); ev.invalidate();
+      if (!imp.ok) { check(false, `${label}: imports`); return; }
+      const src = sourceInfo(imp.node);
+      const { an, snap } = analyse(0, null);
+      const sg = X.suggestThinnest(an, snap.graph), thinnest = thinnestOverride ?? sg.thinnest;
+      const capped = X.cappedAnalysis(an, { inset: 0.25 * thinnest });
+      await say(`${label}: estimating`);
+      const pre = await X.estimateExport(capped, { thinnest });
+      await say(`${label}: search at ${thinnest.toFixed(4)}`);
+      const t1 = performance.now();
+      const search = await X.searchSurface(capped, { thinnest, maxMs: maxSearchMs, maxLeaves: 3000000 });
+      const tSearch = performance.now() - t1;
+      await say(`${label}: building the mesh`);
+      let peak = heapNow(), low = peak;
+      const built = await X.buildMesh(capped, search, { maxMs: o.fileMaxMs, keepUnwelded: true, onProgress: (p) => { banner.textContent = `Testing: ${label}: building the mesh, ${Math.round(100 * p.fraction)}%`; const hh = heapNow(); if (hh !== null) { if (peak === null || hh > peak) peak = hh; if (low === null || hh < low) low = hh; } } });
+      await say(`${label}: checking the mesh`);
+      const t2 = performance.now();
+      const chk = X.checkMesh(capped, built.mesh, { h: search.h });
+      const chkBefore = built.mesh.indicesBeforeWeld ? X.checkMesh(capped, { positions: built.mesh.positions, indices: built.mesh.indicesBeforeWeld }, { h: search.h }) : chk;
+      const tCheck = performance.now() - t2, st = built.stats;
+      info(`${label}: thinnest feature ${thinnest.toFixed(4)} (cell ${search.h.toFixed(5)}, margin ${search.margin.toExponential(2)}); search ${Math.round(tSearch)} ms; build ${Math.round(st.elapsedMs)} ms; checking both meshes ${Math.round(tCheck)} ms; ${chk.triangles} triangles (${chkBefore.triangles} before merging), ${chk.usedVertices} vertices; ${chk.degenerate} with no area (${chkBefore.degenerate} before merging), ${chk.slivers} slivers, ${chk.orientation.smallReversed} tiny reversed; ${st.latticeEvaluations} grid-point and ${st.snapEvaluations} snapping evaluations; ${st.droppedTriangles} dropped while building; open edges before merging: ${chkBefore.edges.boundary} (${chkBefore.edges.boundaryZeroLength} between coincident vertices); merging at grid points: ${st.weld ? `${st.weld.groups} groups, ${st.weld.merged} merged, ${st.weld.refused} refused, ${st.weld.removedTriangles} triangles dropped` : 'none'}; parts ${chk.componentCount} (genus after merging ${genusOf(chk).slice(0, 160)}, before merging ${genusOf(chkBefore).slice(0, 160)})`);
+      if (peak !== null && low !== null) info(`${label}: memory (heap) during the build: lowest ${low.toFixed(0)} MB, peak ${peak.toFixed(0)} MB: growth ${(peak - low).toFixed(0)} MB for ${built.mesh.triangleCount} triangles = about ${(((peak - low) * 1048576) / Math.max(1, built.mesh.triangleCount)).toFixed(0)} bytes per triangle (rough: the garbage collector runs meanwhile; the cap estimate assumes 100)`);
+      if (st.unconverged > 0) info(`${label}: ${st.unconverged} vertices did not converge (${st.jumpEdges} at a jump of the field). First suspects: ${JSON.stringify(st.suspects.slice(0, 3))}`);
+      if (chk.hugging) info(`${label}: the worst triangle middle: ${JSON.stringify(chk.hugging.worst)}`);
+      if (chk.orientation.examples.length) info(`${label}: clearly wrong-way triangles: ${JSON.stringify(chk.orientation.examples)}`);
+      check(search.status === 'completed' && built.status === 'completed' && built.complete && st.droppedTriangles === 0, `${label}: the search and the build both complete, and no triangle was dropped`, `search ${search.status}${search.reason ? ' (' + search.reason + ')' : ''}, build ${built.status}${built.reason ? ' (' + built.reason + ')' : ''}, ${st.droppedTriangles} dropped`);
+      check(chk.closed && chk.orientation.wrong === 0, `${label}: the mesh is closed and no sampled triangle clearly faces the wrong way`,
+        `${chk.edges.boundary} open, ${chk.edges.nonManifold} three-way, ${chk.edges.inconsistent} inconsistent edges; ${chk.orientation.wrong} of ${chk.orientation.sampled} clearly wrong way (${chk.orientation.smallReversed} tiny ones at sharp edges not counted)`);
+      const topo = sameTopology(chk, chkBefore);
+      check(topo.length === 0, `${label}: the mesh was closed before merging, and merging at grid points kept the surface exactly as it was (same parts, genus and volume, no pinched vertex, whole-number genus)`, topo.length ? topo.join('; ') : `${chk.componentCount} part(s), genus ${genusOf(chk).slice(0, 200)}, ${chk.vertexManifold.bad} pinched vertices`);
+      check(st.unconverged === 0 && chk.hugging && chk.hugging.max <= search.h && chk.degenerate <= 0.02 * chk.triangles, `${label}: every vertex is on the surface, every sampled triangle middle is within one cell of it, and under 2% of the triangles have no area`,
+        `residual ${st.maxVertexResidual.toExponential(2)}, ${st.unconverged} not converged; triangle middles stray at most ${chk.hugging ? chk.hugging.max.toFixed(5) : '-'} (p99 ${chk.hugging ? chk.hugging.p99.toFixed(5) : '-'}, limit ${search.h.toFixed(5)}); ${chk.degenerate} zero-area triangles of ${chk.triangles}`);
+      const dv = Math.abs(chk.volume - src.volume) / src.volume;
+      check(dv <= volTol, `${label}: the exported volume matches the source mesh's own volume (within ${pct(volTol)})`, `exported ${chk.volume.toFixed(4)}, source ${src.volume.toFixed(4)}, off by ${pct(dv)}`);
+      if (src.turned) { info(`${label}: the node is rotated, so the surface-coverage check was skipped`); }
+      else {
+        const rv = reverseCheck(built.mesh, src, search.h);
+        check(rv.n > 0 && rv.far / rv.n <= 0.01, `${label}: nothing of the source surface is missing (99% of ${rv.n} sampled source triangles have an exported triangle within two cells)`, `${rv.far} farther than two cells; the farthest is ${Number.isFinite(rv.max) ? rv.max.toFixed(4) : 'infinite'} (${(rv.max / search.h).toFixed(1)} cells)`);
+      }
+      const ratio = pre.ok ? pre.triangles / chk.triangles : 0;
+      check(pre.ok && ratio > 0.6 && ratio < 1.5 && chk.triangles <= pre.trianglesHigh, `${label}: the estimate of the number of triangles is within 40% of the real count, and the real count lies inside the stated range`, `estimated ${pre.ok ? Math.round(pre.triangles) : '-'} (range up to ${pre.ok ? Math.round(pre.trianglesHigh) : '-'}) triangles and ${pre.ok ? pre.seconds.toFixed(0) : '-'}-${pre.ok ? pre.secondsHigh.toFixed(0) : '-'} s; real ${chk.triangles} triangles and ${Math.round((tSearch + st.elapsedMs) / 1000)} s (search plus build)`);
+      return { built, chk, search };
+    };
+    await importedCase('Imported pyramid (4 big triangles)', toBinary([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(f => { const V = [[0, 0, 0], [3, 0, 0], [0.5, 2.0, 0.4], [1.0, 0.6, 2.5]].map(([x, y, z]) => [x + 10, y - 7, z + 4]); return [...V[f[0]], ...V[f[1]], ...V[f[2]]]; })), 'mt-tetra.stl', 0.08, 120000, 0.06);
+
+    // ── 7. your file ──
+    if (file) {
+      const r2 = await importedCase('Your file', await file.arrayBuffer(), file.name, null, 300000, 0.05);
+      if (r2) {
+        const buf = X.meshToSTL(r2.built.mesh, { header: 'Isoline lamp test' });
+        check(buf.byteLength === 84 + 50 * r2.built.mesh.triangleCount, 'Your file: the exported STL has exactly the expected size', `${(buf.byteLength / 1048576).toFixed(1)} MB for ${r2.built.mesh.triangleCount} triangles`);
+      }
+    }
+  } finally {
+    banner.remove();
+    try { graph.clear(); graph.deserialize(savedGraph); ev.setTime(savedTime); ev.invalidate(); sm._refreshView(); } catch (e) { origConsoleError.call(console, 'Could not restore the scene:', e.message); }
+    try { API.listAssets().forEach(a => { if (!savedAssets.has(a.id)) API.removeAsset(a.id); }); } catch (e) { /* ignore */ }
+    window.removeEventListener('error', onWinErr);
+    console.error = origConsoleError;
+    console.log = quiet.log; console.info = quiet.info; console.debug = quiet.debug; console.trace = quiet.trace;
+  }
+  check(pageErrors.length === 0, `No console errors or uncaught exceptions during the run${pageErrors.length ? ': ' + pageErrors.slice(0, 3).join(' | ') : ''}`);
+  const passed = results.filter(r => r.pass).length;
+  console.log(`\n=== isolineMeshTest: ${passed}/${results.length} passed ===`);
+  return { passed, total: results.length };
+};
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// The Isoline test suite: ONE script that runs every console test.
+//
+//   await window.isolineSuite();                              run everything (asks once for your lamp STL; Cancel skips the lamp parts)
+//   await window.isolineSuite({ only: ['export', 'look'] }); run only these parts
+//   await window.isolineSuite({ skip: ['mesh'] });           run everything except these parts
+//   await window.isolineSuite({ lamp: false });              do not ask for the lamp
+//   await window.isolineSuite({ keepScene: true });          leave the last part's scene on screen (to look around in the three views)
+//   await window.isolineSuite({ dwellMs: 4000 });            how long each model stays on screen in each view
+//   await window.isolineSuite({ heavy: false });              skip the slow lamp exports (several minutes each)
+//   window.isolineSuite.list();                               the part names
+// Part names: primitives, analysis, search, mesh, export, frame, dialog, workflow, embedProof, exactness, look
+// ═════════════════════════════════════════════════════════════════════════════
+(function () {
+  'use strict';
+  const ORDER = [];
+  const add = (id, title, o) => ORDER.push({ id, title, ...o });
+
+  // ── the parts written for this suite (they get a shared harness) ──
+  function makeH(ctx) {
+    const sm = window._sceneManager, NC = window._nodeCanvas, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport, X = API.extraction;
+    const H = { sm, NC, graph, ev, API, X, ctx, results: [], R: { min: [-8, -8, -8], max: [8, 8, 8] } };
+    H.EXPORT = { time: 0, thinnest: 0.1, region: H.R };
+    H.check = (ok, label, detail = '') => { H.results.push({ label, pass: !!ok }); const d = String(detail); ctx.log(`${ok ? '✅' : '❌'} ${label}${d ? ' — ' + (d.length > 700 ? d.slice(0, 700) + ' …(cut)' : d) : ''}`); };
+    H.info = (m) => ctx.log(`ℹ️ ${String(m).slice(0, 900)}`);
+    H.sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    H.sub = async (name, fn) => { try { await fn(); } catch (e) { H.check(false, `${name}: this part stopped with an error`, e && e.message ? e.message : e); } };
+    H.round = (x, d = 4) => (Number.isFinite(x) ? Number(x.toPrecision(d)) : x);
+    H.within = (x, want, tol) => Math.abs(x - want) <= tol;
+    let seed = 12345; H.rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+
+    // ── building scenes ──
+    H.make = () => {
+      graph.clear(); ev.invalidate();
+      const out = sm._ensureOutputNode();
+      return {
+        out,
+        add: (type, params = {}, tf = null) => graph.addNode(type, params, { x: 0, y: 0 }, null, tf),
+        link: (from, fromPort, to, toPort) => graph.addEdge(from.id, fromPort, to.id, toPort),
+        send: (n, port = 'sdf') => graph.addEdge(n.id, port, out.id, 'sdf'),
+      };
+    };
+    H.reset = () => { graph.clear(); ev.invalidate(); return sm._ensureOutputNode(); };
+    H.BOX = (b, w, h, d, tf) => b.add('box', { width: w, height: h, depth: d, cornerRounding: 0 }, tf);
+    const SHAPES = new Set(['sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane', 'importedGeometry', 'circle', 'triangle', 'arc', 'lineSegment', 'regularPolygon', 'polytope']);
+    H.portOf = (n) => (SHAPES.has(n.type) ? 'sdf' : 'result');
+    H.clearOutputEdges = () => { const o = sm._ensureOutputNode(); (graph.getAllIncomingEdges(o.id, 'sdf') || []).slice().forEach(e => graph.removeEdge(e.id)); return o; };
+    H.showOnly = (node) => { const o = H.clearOutputEdges(); graph.addEdge(node.id, H.portOf(node), o.id, 'sdf'); ev.invalidate(); return o; };
+    H.byType = (type) => [...graph.nodes.values()].find(n => n.type === type);
+    H.dropToast = () => { const t = document.getElementById('nc-toast'); if (t) t.remove(); };
+    H.cardOf = (id) => document.querySelector(`.nc-card[data-node-id="${id}"]`);
+    H.toBinary = (tris) => { const buf = new ArrayBuffer(84 + 50 * tris.length), dv = new DataView(buf); dv.setUint32(80, tris.length, true); let off = 84; tris.forEach(t => { off += 12; t.forEach(x => { dv.setFloat32(off, x, true); off += 4; }); off += 2; }); return buf; };
+    H.mkTetra = (V) => H.toBinary([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(f => [...V[f[0]], ...V[f[1]], ...V[f[2]]]));
+    H.tetra = H.mkTetra([[0, 0, 0], [3, 0, 0], [0.5, 2.0, 0.4], [1.0, 0.6, 2.5]]);
+    H.tetraB = H.mkTetra([[0, 0, 0], [2.2, 0, 0], [0.3, 2.6, 0.2], [0.9, 0.4, 2.1]]);
+    H.freshImport = async () => { graph.clear(); ev.invalidate(); sm._ensureOutputNode(); const imp = await API.importSTLAsNode(H.tetra, { name: 'suite-test.stl', upAxis: 'Z' }); ev.invalidate(); NC._ensureOutputWired(); await H.sleep(400); return imp; };
+    // an imported tetrahedron (optionally shrunk by `factor` and re-centred on the origin), connected to the Output
+    H.importTetra = async (factor = 1, buf = null) => {
+      const imp = await API.importSTLAsNode(buf || H.tetra, { name: 'suite-embed.stl', upAxis: 'Z' });
+      let nd = graph.nodes.get(imp.node.id);
+      if (factor !== 1) {
+        const t = { ...nd.transform }, s0 = t.scale ?? 1;
+        graph.updateNodeTransform(nd.id, 'scale', s0 * factor);
+        ['posX', 'posY', 'posZ'].forEach(k => graph.updateNodeTransform(nd.id, k, (t[k] ?? 0) * factor));
+        H.showOnly(nd);
+        const c = H.insidePoint(ev.getRootSDF(), 1.2, 12000);
+        if (c) { nd = graph.nodes.get(nd.id); graph.updateNodeTransform(nd.id, 'posX', (nd.transform.posX ?? 0) - c.x); graph.updateNodeTransform(nd.id, 'posY', (nd.transform.posY ?? 0) - c.y); graph.updateNodeTransform(nd.id, 'posZ', (nd.transform.posZ ?? 0) - c.z); }
+      }
+      return graph.nodes.get(nd.id);
+    };
+    H.insidePoint = (f, half, tries) => { let sx = 0, sy = 0, sz = 0, n = 0; for (let i = 0; i < tries && n < 80; i++) { const p = { x: (H.rnd() * 2 - 1) * half, y: (H.rnd() * 2 - 1) * half, z: (H.rnd() * 2 - 1) * half }; if (f(p) < 0) { sx += p.x; sy += p.y; sz += p.z; n++; } } return n ? { x: sx / n, y: sy / n, z: sz / n } : null; };
+    // a point on the surface of a shape (walk out from its middle, then bisect), and the outward direction there
+    H.surfaceAnchor = (f, withNormal = false) => {
+      const c = H.insidePoint(f, 3, 8000); if (!c) return null;
+      const dv = [0.3, 1, 0.2], dl = Math.hypot(...dv), d = dv.map(a => a / dl), at = (t) => ({ x: c.x + d[0] * t, y: c.y + d[1] * t, z: c.z + d[2] * t });
+      let t = 0; while (t < 20 && f(at(t)) < 0) t += 0.02;
+      let lo = t - 0.02, hi = t; for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (f(at(m)) < 0) lo = m; else hi = m; }
+      const p = at((lo + hi) / 2);
+      if (!withNormal) return p;
+      const h = 1e-3, g = { x: f({ ...p, x: p.x + h }) - f({ ...p, x: p.x - h }), y: f({ ...p, y: p.y + h }) - f({ ...p, y: p.y - h }), z: f({ ...p, z: p.z + h }) - f({ ...p, z: p.z - h }) }, gl = Math.hypot(g.x, g.y, g.z) || 1;
+      return { p, n: { x: g.x / gl, y: g.y / gl, z: g.z / gl } };
+    };
+    H.addEmbed = (host, guest, anchor, operation, extra = {}) => {
+      const out = H.clearOutputEdges();
+      const e = graph.addNode('embedNode', { operation, width: 0.06, anchorX: anchor.x, anchorY: anchor.y, anchorZ: anchor.z, regionSize: 0.8, depth: 0.7, edgeSoftness: 0.25, seamSmoothness: 0, regionId: 0, guestConfigs: [], ...extra }, { x: 0, y: 0 });
+      graph.addEdge(host.id, H.portOf(host), e.id, 'hostSdf');
+      if (guest) graph.addEdge(guest.id, H.portOf(guest), e.id, 'guestSdf');
+      graph.addEdge(e.id, 'result', out.id, 'sdf');
+      ev.invalidate();
+      return e;
+    };
+    // a scene that stays "estimated" for good: a decoration on a tiling host
+    H.estimatedScene = () => {
+      const b = H.make();
+      const e = b.add('embedNode', { operation: 'emboss', width: 0.06, anchorX: 0, anchorY: 0.8, anchorZ: 0, regionSize: 0.5, depth: 0.3, edgeSoftness: 0.25, seamSmoothness: 0, regionId: 0, guestConfigs: [] });
+      const t = b.add('tilingNode', { lattice: 'square', periodX: 2.5, periodY: 2.5, periodZ: 2.5, offsetX: 0, offsetY: 0, isoOffset: 0, extent: 'finite', countX: 3, countY: 1, countZ: 1 });
+      b.link(b.add('sphere', { radius: 0.8 }), 'sdf', t, 'sdf'); b.link(t, 'result', e, 'hostSdf'); b.link(b.add('sphere', { radius: 0.25 }), 'sdf', e, 'guestSdf'); b.send(e, 'result');
+      ev.invalidate();
+    };
+    // a painted stroke across the surface near the anchor, written straight into the host's mask
+    H.paintStroke = (host, anchor, n, f) => {
+      const h0 = Math.abs(n.y) < 0.9 ? { x: 0, y: 1, z: 0 } : { x: 1, y: 0, z: 0 };
+      let T = { x: n.y * h0.z - n.z * h0.y, y: n.z * h0.x - n.x * h0.z, z: n.x * h0.y - n.y * h0.x }; const tl = Math.hypot(T.x, T.y, T.z); T = { x: T.x / tl, y: T.y / tl, z: T.z / tl };
+      const B = { x: n.y * T.z - n.z * T.y, y: n.z * T.x - n.x * T.z, z: n.x * T.y - n.y * T.x };
+      const samples = [];
+      for (let i = 0; i < 7; i++) {
+        const s = (i - 3) * 0.1; let p = { x: anchor.x + T.x * s, y: anchor.y + T.y * s, z: anchor.z + T.z * s };
+        let lo = -0.5, hi = 0.5; const at = (t) => ({ x: p.x + n.x * t, y: p.y + n.y * t, z: p.z + n.z * t });
+        if (f(at(hi)) > 0 && f(at(lo)) < 0) { for (let k = 0; k < 40; k++) { const m = (lo + hi) / 2; if (f(at(m)) < 0) lo = m; else hi = m; } p = at((lo + hi) / 2); }
+        samples.push({ x: p.x, y: p.y, z: p.z, nx: n.x, ny: n.y, nz: n.z, tx: T.x, ty: T.y, tz: T.z, bx: B.x, by: B.y, bz: B.z, w: 1, Sxx: 0, Sxy: 0, Syy: 0 });
+      }
+      graph.updateNodeMask(host.id, 'mode', 'geodesic'); graph.updateNodeMask(host.id, 'falloffRadius', 0.25); graph.updateNodeMask(host.id, 'normalThreshold', -1);
+      const localSamples = sm._snapPointsToSurface(sm._isolatedSDF(host.id), samples, graph.nodes.get(host.id).transform || {});   // world -> the host's own local space, like the real paint tool
+      graph.updateNodeMask(host.id, 'samples', localSamples.length ? localSamples : samples); graph.updateNodeMask(host.id, 'strokeBreaks', []); graph.updateNodeMask(host.id, 'strokeLengths', [0.6]); graph.updateNodeMask(host.id, 'enabled', true);
+      ev.invalidate();
+    };
+    // a thin model may not be under the exact centre of the screen: try rays outward from the centre until one hits
+    H.findHit = (hostId) => {
+      const rect = sm._mountEl.getBoundingClientRect(), cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2, offs = [];
+      for (let dy = -0.45 * rect.height; dy <= 0.45 * rect.height; dy += 12) for (let dx = -0.45 * rect.width; dx <= 0.45 * rect.width; dx += 12) offs.push([dx, dy]);
+      offs.sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
+      for (let i = 0; i < offs.length && i < 5000; i++) { const h = sm.pickSurfacePointOnNode(hostId, cx + offs[i][0], cy + offs[i][1]); if (h) return { hit: h, tries: i + 1 }; }
+      return { hit: null, tries: Math.min(offs.length, 5000) };
+    };
+
+    // ── reading exports ──
+    H.okExport = (r) => r.ok && r.report.mesh.closed && r.report.checks.every(c => c.pass);
+    H.failText = (r) => (r.report ? `${r.report.label}; ${r.report.mesh.triangles} triangles, ${r.report.mesh.parts} part(s); ${r.report.checks.filter(c => !c.pass).map(c => c.name.slice(0, 48) + ' (' + c.detail + ')').join('; ') || 'every check passed'}` : `${r.status}: ${r.reason}`);
+    H.bbox = (mesh) => { const P = mesh.positions, I = mesh.indices, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity]; for (let i = 0; i < I.length; i++) { const v = I[i] * 3; for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], P[v + k]); hi[k] = Math.max(hi[k], P[v + k]); } } return { lo, hi, mid: [0, 1, 2].map(k => (lo[k] + hi[k]) / 2) }; };
+    H.headerOf = (stl) => { const dv = new DataView(stl); let s = ''; for (let i = 0; i < 80 && dv.getUint8(i) !== 0; i++) s += String.fromCharCode(dv.getUint8(i)); return s; };
+    H.firstDiff = (a, b) => { let i = 0; while (i < a.length && a[i] === b[i]) i++; return `first difference at character ${i}: "${a.slice(Math.max(0, i - 30), i + 50)}" versus "${b.slice(Math.max(0, i - 30), i + 50)}"`; };
+    H.meshVolume = (node) => {
+      const a = API.getAsset(node.params.assetId), m = a.geometry.mesh, sc = node.transform.scale ?? 1, P = m.positions, I = m.indices; let v = 0;
+      for (let i = 0; i < I.length; i += 3) { const a0 = I[i] * 3, b0 = I[i + 1] * 3, c0 = I[i + 2] * 3; v += (P[a0] * (P[b0 + 1] * P[c0 + 2] - P[b0 + 2] * P[c0 + 1]) - P[a0 + 1] * (P[b0] * P[c0 + 2] - P[b0 + 2] * P[c0]) + P[a0 + 2] * (P[b0] * P[c0 + 1] - P[b0 + 1] * P[c0])) / 6; }
+      return Math.abs(v) * sc ** 3;
+    };
+    H.parseSTL = (buf) => {
+      const dv = new DataView(buf), n = dv.getUint32(80, true), lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      let vol = 0, bad = 0, checked = 0;
+      for (let t = 0; t < n; t++) {
+        const o = 84 + 50 * t, nx = dv.getFloat32(o, true), ny = dv.getFloat32(o + 4, true), nz = dv.getFloat32(o + 8, true), v = [];
+        for (let k = 0; k < 3; k++) { const p = [dv.getFloat32(o + 12 + 12 * k, true), dv.getFloat32(o + 16 + 12 * k, true), dv.getFloat32(o + 20 + 12 * k, true)]; v.push(p); for (let a = 0; a < 3; a++) { lo[a] = Math.min(lo[a], p[a]); hi[a] = Math.max(hi[a], p[a]); } }
+        const [a, b, c] = v;
+        vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+        if (t % 7 === 0) {
+          const ex = b[0] - a[0], ey = b[1] - a[1], ez = b[2] - a[2], fx = c[0] - a[0], fy = c[1] - a[1], fz = c[2] - a[2];
+          const cx = ey * fz - ez * fy, cy = ez * fx - ex * fz, cz = ex * fy - ey * fx, len = Math.hypot(cx, cy, cz);
+          if (len > 1e-4) { checked++; if (cx * nx + cy * ny + cz * nz < 0.9 * len) bad++; }
+        }
+      }
+      return { n, lo, hi, vol, bad, checked, header: H.headerOf(buf), ext: (a) => hi[a] - lo[a], mid: (a) => (hi[a] + lo[a]) / 2 };
+    };
+    // brute force: does any triangle's edge pierce the inside of another triangle that shares no vertex with it?
+    const segTri = (px, py, pz, qx, qy, qz, ax, ay, az, bx, by, bz, cx, cy, cz) => {
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az, e2x = cx - ax, e2y = cy - ay, e2z = cz - az, dx = qx - px, dy = qy - py, dz = qz - pz;
+      const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x, det = e1x * hx + e1y * hy + e1z * hz;
+      if (Math.abs(det) < 1e-14) return false;
+      const f = 1 / det, sx = px - ax, sy = py - ay, sz = pz - az, u = f * (sx * hx + sy * hy + sz * hz);
+      if (u <= 1e-9 || u >= 1 - 1e-9) return false;
+      const qx2 = sy * e1z - sz * e1y, qy2 = sz * e1x - sx * e1z, qz2 = sx * e1y - sy * e1x, v = f * (dx * qx2 + dy * qy2 + dz * qz2);
+      if (v <= 1e-9 || u + v >= 1 - 1e-9) return false;
+      const t = f * (e2x * qx2 + e2y * qy2 + e2z * qz2);
+      return t > 1e-9 && t < 1 - 1e-9;
+    };
+    H.countSelfIntersections = (mesh, cell) => {
+      const P = mesh.positions, I = mesh.indices, T = I.length / 3, grid = new Map(), K = (x, y, z) => ((x + 2048) * 4096 + (y + 2048)) * 4096 + (z + 2048);
+      for (let t = 0; t < T; t++) {
+        let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+        for (let m = 0; m < 3; m++) { const v = I[3 * t + m] * 3; x0 = Math.min(x0, P[v]); x1 = Math.max(x1, P[v]); y0 = Math.min(y0, P[v + 1]); y1 = Math.max(y1, P[v + 1]); z0 = Math.min(z0, P[v + 2]); z1 = Math.max(z1, P[v + 2]); }
+        for (let cx = Math.floor(x0 / cell); cx <= Math.floor(x1 / cell); cx++) for (let cy = Math.floor(y0 / cell); cy <= Math.floor(y1 / cell); cy++) for (let cz = Math.floor(z0 / cell); cz <= Math.floor(z1 / cell); cz++) { const k = K(cx, cy, cz); let l = grid.get(k); if (!l) { l = []; grid.set(k, l); } l.push(t); }
+      }
+      const share = (t1, t2) => { for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (I[3 * t1 + a] === I[3 * t2 + b]) return true; return false; };
+      const pierce = (t1, t2) => { const a = I[3 * t2] * 3, b = I[3 * t2 + 1] * 3, c = I[3 * t2 + 2] * 3; for (let e = 0; e < 3; e++) { const p = I[3 * t1 + e] * 3, q = I[3 * t1 + (e + 1) % 3] * 3; if (segTri(P[p], P[p + 1], P[p + 2], P[q], P[q + 1], P[q + 2], P[a], P[a + 1], P[a + 2], P[b], P[b + 1], P[b + 2], P[c], P[c + 1], P[c + 2])) return true; } return false; };
+      const seen = new Set(); let count = 0, tested = 0;
+      grid.forEach((list) => { for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) { const t1 = list[i], t2 = list[j], k = t1 < t2 ? t1 * T + t2 : t2 * T + t1; if (seen.has(k)) continue; seen.add(k); if (share(t1, t2)) continue; tested++; if (pierce(t1, t2) || pierce(t2, t1)) count++; } });
+      return { count, tested };
+    };
+
+    // ── the export window ──
+    H.dlg = () => document.getElementById('nc-export-dialog');
+    H.q = (role) => (H.dlg() ? H.dlg().querySelector(`[data-role="${role}"]`) : null);
+    H.stateOf = () => { const s = H.q('status'); return s ? s.dataset.state : null; };
+    H.txt = () => (H.dlg() ? H.dlg().textContent : '');
+    H.waitState = async (states, ms = 120000) => { const set = new Set([].concat(states)), t0 = performance.now(); while (performance.now() - t0 < ms) { if (H.dlg() && set.has(H.stateOf())) return H.stateOf(); await H.sleep(40); } return `timeout (state: ${H.stateOf()})`; };
+    H.setInput = (el, value) => { el.value = String(value); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+    H.closeDlg = async () => { if (H.dlg()) { H.q('close').click(); await H.sleep(40); } };
+    H.finished = ['done', 'failed', 'decision', 'error', 'cancelled'];
+    H.readFile = async (dl) => { try { return dl ? H.parseSTL(await (await fetch(dl.href)).arrayBuffer()) : null; } catch (e) { return null; } };
+
+    // ── seeing a model in the three views, with the toolbar's own button ──
+    H.goMode = async (mode) => { for (let g = 0; g < 5 && sm.renderMode !== mode; g++) { if (NC._renderModeBtn.disabled) NC._toggleRenderMode(); else NC._renderModeBtn.click(); await H.sleep(500); } return sm.renderMode === mode; };
+    H.canvasOf = (mode) => (mode === 'rayMarch' ? sm.rayMarchRenderer && sm.rayMarchRenderer._canvas : mode === 'glsl' ? sm.sdfRenderer && sm.sdfRenderer._canvas : sm.renderer && sm.renderer.domElement);
+    H.pixelStats = async (canvas) => {
+      const img = new Image(); img.src = canvas.toDataURL('image/png'); await img.decode();
+      const W = Math.min(img.width, 1200), Hh = Math.round(img.height * W / img.width), c = document.createElement('canvas'); c.width = W; c.height = Hh;
+      const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, W, Hh);
+      const d = g.getImageData(0, 0, W, Hh).data, px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+      const cs = [px(0, 0), px(W - 1, 0), px(0, Hh - 1), px(W - 1, Hh - 1)], bg = [0, 1, 2].map(k => cs.reduce((s, q) => s + q[k], 0) / 4);
+      const m = new Uint8Array(W * Hh); let n = 0;
+      for (let i = 0; i < W * Hh; i++) if (Math.abs(d[4 * i] - bg[0]) + Math.abs(d[4 * i + 1] - bg[1]) + Math.abs(d[4 * i + 2] - bg[2]) > 60) { m[i] = 1; n++; }
+      let iso = 0;
+      for (let y = 1; y < Hh - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x; if (!m[i]) continue; if (!(m[i - 1] || m[i + 1] || m[i - W] || m[i + W] || m[i - W - 1] || m[i - W + 1] || m[i + W - 1] || m[i + W + 1])) iso++; }
+      return { frac: n / (W * Hh), isolated: n ? iso / n : 0 };
+    };
+    // what the exact mesh should cover: rays from the camera through a grid of pixels, sphere-traced against the exact distance
+    H.cpuCoverage = (f, cols = 200, rows = 130) => {
+      const cam = sm.camera; cam.updateMatrixWorld(true); const V3 = cam.position.constructor; let hits = 0;
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        const nx = ((i + 0.5) / cols) * 2 - 1, ny = -(((j + 0.5) / rows) * 2 - 1), dir = new V3(nx, ny, 0.5).unproject(cam).sub(cam.position).normalize();
+        let t = 0.01;
+        for (let s = 0; s < 160; s++) { const p = { x: cam.position.x + dir.x * t, y: cam.position.y + dir.y * t, z: cam.position.z + dir.z * t }; const d = f(p); if (d < 0.0015) { hits++; break; } t += d; if (t > 60) break; }
+      }
+      return hits / (cols * rows);
+    };
+    H.contourVertices = () => { let n = 0; const obj = sm.currentSchur && sm.currentSchur.object; if (obj && obj.traverse) obj.traverse((o) => { if (o.geometry && o.geometry.attributes && o.geometry.attributes.position) n += o.geometry.attributes.position.count; }); return n; };
+    H.viewInAllModes = async (name) => {
+      NC._updateDropdownAvailability && NC._updateDropdownAvailability();
+      H.check(!NC._composeBtn.disabled && !NC._renderModeBtn.disabled, `${name}: the Render and mode-switch buttons are enabled`, `Render ${NC._composeBtn.disabled ? 'GREYED' : 'enabled'}, mode button ${NC._renderModeBtn.disabled ? 'GREYED' : 'enabled'}`);
+      const w0 = ctx.warns.length;
+      for (const [mode, label] of [['marchingSquares', 'flat contour view'], ['glsl', 'GLSL view'], ['rayMarch', 'Ray March view']]) {
+        if (!(await H.goMode(mode))) { H.check(false, `${name}: the mode button reaches the ${label}`, `stuck in ${sm.renderMode}`); continue; }
+        NC._renderInPlace();
+        if (mode !== 'marchingSquares') {   // drawing the shader starts baking each model's distance volume: wait until all are ready before taking the picture
+          const ids = [...graph.nodes.values()].filter(n => n.type === 'importedGeometry' && n.params.assetId).map(n => n.params.assetId), t0 = performance.now();
+          while (ids.some(id => !API.getVolume(id)) && performance.now() - t0 < 90000) { NC._renderInPlace(); await H.sleep(300); }
+        }
+        await H.sleep(ctx.dwell); NC._renderInPlace();
+        const cv = H.canvasOf(mode), visible = !!cv && getComputedStyle(cv).display !== 'none' && getComputedStyle(cv).opacity !== '0';
+        if (mode === 'marchingSquares') {
+          const n = H.contourVertices();
+          H.check(visible && n > 0, `${name}: the ${label} draws the model's outline`, `${n} outline vertices`);
+          const bad = ctx.warns.slice(w0).filter(m => /no visible\s+surface|found nothing to draw/.test(m)).length;
+          H.check(!(bad > 0 && n > 0), `${name}: the flat view does not claim "nothing to see" while it is drawing the model's outline`, bad ? `the warning appeared ${bad} time(s) although ${n} outline vertices were drawn` : 'no such warning');
+        } else {
+          const src = mode === 'glsl' ? sm._lastGLSLSource : sm._lastRayMarchSource, st = cv ? await H.pixelStats(cv) : { frac: 0 };
+          H.check(visible && typeof src === 'string' && src.length > 0 && st.frac > 0.003, `${name}: the ${label} compiles and shows the model`, `shader ${typeof src === 'string' && src.length ? src.length + ' characters' : 'MISSING'}; ${(st.frac * 100).toFixed(1)}% of the picture is the model; canvas ${visible ? 'visible' : 'HIDDEN'}`);
+        }
+      }
+      await H.goMode('marchingSquares');
+    };
+    return H;
+  }
+
+  // ── the runner ──
+  const pickFile = () => new Promise((resolve) => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.stl'; i.onchange = () => resolve(i.files[0] || null); i.oncancel = () => resolve(null); i.click(); });
+
+  window.isolineSuite = async function (opts = {}) {
+    if (!window._nodeCanvas || !window._sceneManager || !window._isolineImport || !window._isolineImport.extraction || !window._stateStore) { console.error('Reload the page: the app is not ready (window._nodeCanvas, _sceneManager, _stateStore or _isolineImport is missing).'); return; }
+    const only = opts.only ? [].concat(opts.only) : null, skip = new Set([].concat(opts.skip || []));
+    const list = ORDER.filter(s => (!only || only.includes(s.id)) && !skip.has(s.id));
+    if (!list.length) { console.error(`No part matches. The parts are: ${ORDER.map(s => s.id).join(', ')}`); return; }
+    const LOG = console.log.bind(console), origWarn = console.warn, origError = console.error;
+    let lampFile = opts.lampFile || null;
+    if (!lampFile && opts.lamp !== false && list.some(s => s.lamp)) { LOG('📂 Choose your lamp STL in the file window (Cancel skips the lamp parts).'); lampFile = await pickFile(); }
+    const sm = window._sceneManager, NC = window._nodeCanvas, graph = window._stateStore.nodeGraph, ev = sm.evaluator, API = window._isolineImport;
+    const outer = { graph: graph.serialize(), time: ev._time, assets: new Set(API.listAssets().map(a => a.id)), mode: sm.renderMode, open: NC._open };
+    const summary = [];
+    for (let k = 0; k < list.length; k++) {
+      const sec = list[k], t0 = performance.now(), last = k === list.length - 1;
+      LOG(`\n━━━━━━━━ ${sec.title} (${sec.id}) ━━━━━━━━`);
+      let res;
+      if (sec.legacy) {
+        try { const r = await window[sec.legacy](sec.lamp ? (lampFile ? { lampFile } : { noFile: true }) : {}); res = { passed: r ? r.passed : 0, total: r ? r.total : 0, failed: r ? [] : ['the part returned nothing'] }; }
+        catch (e) { res = { passed: 0, total: 1, failed: [`stopped with an error: ${e.message}`] }; }
+      } else {
+        const warns = [], errors = [], keep = last && opts.keepScene === true;
+        const ctx = { log: LOG, warns, lampFile, dwell: opts.dwellMs ?? 2500, keepScene: keep, heavy: opts.heavy !== false };
+        const q = { log: console.log, info: console.info, debug: console.debug, trace: console.trace };
+        console.log = console.info = console.debug = console.trace = () => {};
+        console.warn = (...a) => { warns.push(a.map(String).join(' ')); origWarn.apply(console, a); };
+        console.error = (...a) => { errors.push(a.map(String).join(' ').slice(0, 300)); origError.apply(console, a); };
+        const onErr = (e) => errors.push(String(e.message || e).slice(0, 300)); window.addEventListener('error', onErr);
+        const H = makeH(ctx);
+        try { if (!NC._open) NC.open(); await sec.run(H); }
+        catch (e) { H.check(false, `${sec.title}: stopped with an error`, e && e.message ? e.message : e); }
+        finally {
+          document.querySelectorAll('#nc-export-dialog, #nc-export-panel').forEach(el => el.remove()); H.dropToast();
+          if (!keep) {
+            try { graph.clear(); graph.deserialize(outer.graph); ev.setTime(outer.time); ev.invalidate(); sm._refreshView(); } catch (e) { origError.call(console, 'Could not restore the scene:', e.message); }
+            try { API.listAssets().forEach(a => { if (!outer.assets.has(a.id)) API.removeAsset(a.id); }); } catch (e) { /* ignore */ }
+          }
+          try { NC._rebuildCards(); NC._drawEdges(); NC._updateGraphStatusLabel(); } catch (e) { /* ignore */ }
+          window.removeEventListener('error', onErr); console.warn = origWarn; console.error = origError;
+          console.log = q.log; console.info = q.info; console.debug = q.debug; console.trace = q.trace;
+        }
+        H.check(errors.length === 0, `${sec.title}: no console errors or uncaught exceptions${errors.length ? ': ' + errors.slice(0, 3).join(' | ') : ''}`);
+        res = { passed: H.results.filter(r => r.pass).length, total: H.results.length, failed: H.results.filter(r => !r.pass).map(r => r.label) };
+      }
+      res.id = sec.id; res.title = sec.title; res.seconds = Math.round((performance.now() - t0) / 1000);
+      summary.push(res);
+      LOG(`   → ${res.passed}/${res.total} passed in ${res.seconds} s`);
+    }
+    if (!(opts.keepScene === true)) {
+      try { for (let g = 0; g < 3 && sm.renderMode !== outer.mode; g++) { if (NC._renderModeBtn.disabled) NC._toggleRenderMode(); else NC._renderModeBtn.click(); await new Promise(r => setTimeout(r, 700)); } } catch (e) { /* ignore */ }
+      try { if (!outer.open) NC.close(); } catch (e) { /* ignore */ }
+    }
+    const P = summary.reduce((s, r) => s + r.passed, 0), T = summary.reduce((s, r) => s + r.total, 0);
+    LOG('\n╔══════════════════════ SUMMARY ══════════════════════');
+    summary.forEach(r => LOG(`║ ${r.passed === r.total ? '✅' : '❌'} ${r.title.padEnd(46)} ${String(r.passed).padStart(3)}/${String(r.total).padEnd(3)} ${String(r.seconds).padStart(5)} s`));
+    LOG(`╚═ ${P === T ? '✅' : '❌'} TOTAL ${P}/${T} passed`);
+    const bad = summary.filter(r => r.failed && r.failed.length);
+    if (bad.length) { LOG('\nFailed checks:'); bad.forEach(r => r.failed.slice(0, 25).forEach(f => LOG(`   ❌ [${r.id}] ${f}`))); }
+    return { passed: P, total: T, summary };
+  };
+  window.isolineSuite.list = () => ORDER.forEach(s => console.log(`${s.id.padEnd(12)} ${s.title}${s.lamp ? '  (uses your lamp if you choose one)' : ''}`));
+
+  // ── the older scripts run as parts of their own ──
+  add('primitives', 'Primitive speed limits and time (B1)', { legacy: 'isolinePrimitiveAndTimeTest' });
+  add('analysis', 'Analysis: bounds and labels (B1)', { legacy: 'isolineAnalysisTest' });
+  add('search', 'Search for the surface (B2)', { legacy: 'isolineSearchTest', lamp: true });
+  add('mesh', 'Mesh builder and checks (B3)', { legacy: 'isolineMeshTest', lamp: true });
+
+
+
+  // ═════════════ the export run ═════════════
+  add('export', 'Export run: report, file, checks, second opinion', { lamp: true, run: async (H) => {
+    const { sm, graph, ev, X, within, check } = H;
+    let sphere;
+    { const b = H.make(); sphere = b.add('sphere', { radius: 1.2 }, { posX: 0.3, posY: -0.2 }); b.send(sphere); ev.invalidate(); }
+    const r1 = await X.exportScene(graph, { time: 0, thinnest: 0.1 }), wantV = 4 / 3 * Math.PI * 1.2 ** 3;
+    check(r1.ok && r1.status === 'done' && r1.report.label === 'proven' && r1.report.mesh.parts === 1 && within(r1.report.mesh.volume, wantV, 0.015 * wantV) && r1.report.checks.every(c => c.pass), 'A sphere exports: proven, one closed part, the right volume, every check passed', r1.report ? `${r1.report.summary}; ${H.failText(r1)}` : r1.reason);
+    check(!!r1.stl && r1.stl.byteLength === 84 + 50 * r1.report.mesh.triangles, 'The STL file has exactly the expected size', r1.stl ? `${r1.stl.byteLength} bytes` : 'no file');
+    const fp = r1.report.provenance.construction.fingerprint, hdr = r1.stl ? H.headerOf(r1.stl) : '';
+    check(/^[0-9a-f]{64}$/.test(fp) && /^Isoline export v1 fp=[0-9a-f]{8} /.test(hdr) && hdr.includes(fp.slice(0, 8)) && /proven$/.test(hdr), 'The provenance has a full fingerprint, and a short form of it is in the first bytes of the STL file', `header: "${hdr}"`);
+    check(r1.report.time === 0 && r1.report.provenance.settings.cell === 0.05 && r1.report.provenance.time === 0 && r1.report.settings.thinnestBasis === 'chosen by you', 'The report names the time and the settings that were used');
+    const r1b = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    check(r1b.ok && r1b.report.provenance.construction.fingerprint === fp && r1b.report.mesh.triangles === r1.report.mesh.triangles, 'Exporting the same scene again gives the same fingerprint and the same mesh', `${r1b.report ? r1b.report.mesh.triangles : '-'} triangles`);
+    graph.updateNodeParam(sphere.id, 'radius', 1.1); ev.invalidate();
+    const r1c = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    check(r1c.ok && r1c.report.provenance.construction.fingerprint !== fp, 'Changing a setting of the scene changes the fingerprint');
+    graph.updateNodeParam(sphere.id, 'radius', 1.2); ev.invalidate();
+    const before = JSON.stringify(graph.serialize()); await X.exportScene(graph, { time: 1.5, thinnest: 0.1 }); const after = JSON.stringify(graph.serialize());
+    check(before === after, 'Exporting does not change the live scene', before === after ? '' : H.firstDiff(before, after));
+    check(Math.abs(ev._time - 1.5) > 1e-9, 'Exporting does not push its own time into the live clock (the app\'s own animation loop keeps that clock moving by itself)', `the live clock reads ${ev._time}`);
+
+    // one block, with the Output node's placement
+    let A, B2, U, M;
+    { const b = H.make(); A = b.add('sphere', { radius: 0.8 }, { posX: -1.1 }); B2 = H.BOX(b, 1.2, 1.2, 1.2, { posX: 1.1 }); U = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); M = b.add('polynomialMapper', { c0: 0, c1: 1, c2: 0, c3: 0, band: 1 });
+      b.link(A, 'sdf', U, 'sdfA'); b.link(B2, 'sdf', U, 'sdfB'); b.send(U, 'result'); graph.updateNodeParam(b.out.id, 'posX', 0.5); ev.invalidate(); }
+    const rU = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    check(rU.ok && rU.report.mesh.parts === 2, 'The whole scene exports as two parts', rU.report ? `${rU.report.summary}; ${H.failText(rU)}` : rU.reason);
+    const rA = await X.exportScene(graph, { time: 0, thinnest: 0.1, nodeId: A.id }), bbA = rA.ok ? H.bbox(rA.mesh) : null, vA = 4 / 3 * Math.PI * 0.8 ** 3;
+    check(rA.ok && rA.report.mesh.parts === 1 && within(rA.report.mesh.volume, vA, 0.02 * vA) && within(bbA.lo[0], -1.4, 0.02) && within(bbA.hi[0], 0.2, 0.02), 'Exporting just the sphere block gives one part, in the right place (the Output node\'s move of 0.5 still applies)', rA.ok ? `volume ${rA.report.mesh.volume}, x from ${bbA.lo[0].toFixed(3)} to ${bbA.hi[0].toFixed(3)}` : rA.reason);
+    const rB = await X.exportScene(graph, { time: 0, thinnest: 0.1, nodeId: B2.id });
+    check(rB.ok && rB.report.mesh.parts === 1 && within(rB.report.mesh.volume, 1.728, 0.035), 'Exporting just the box block gives one part with the right volume', rB.report ? `${rB.report.summary}; ${H.failText(rB)}` : rB.reason);
+    const rM = await X.exportScene(graph, { time: 0, thinnest: 0.1, nodeId: M.id });
+    check(!rM.ok && rM.status === 'refused' && /does not make a shape/.test(rM.reason), 'A mapper block cannot be exported, and the message says why', rM.reason);
+    const rX = await X.exportScene(graph, { time: 0, thinnest: 0.1, nodeId: 987654 });
+    check(!rX.ok && rX.status === 'refused' && /does not exist/.test(rX.reason), 'A block that does not exist is refused with a clear message', rX.reason);
+    graph.clear(); ev.invalidate();
+    const r5a = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    check(!r5a.ok && r5a.status === 'refused' && /Output/.test(r5a.reason), 'A scene without an Output node is refused', r5a.reason);
+    H.make(); ev.invalidate();
+    const r5b = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    check(!r5b.ok && r5b.status === 'refused' && /nothing connected/i.test(r5b.reason), 'An Output node with nothing connected is refused', r5b.reason);
+
+    // the region's edge
+    const REG = { min: [-2.2, -2.2, -2.2], max: [2.2, 2.2, 2.2] };
+    { const b = H.make(); b.send(b.add('sphere', { radius: 2.0 }, { posX: 0.8 })); ev.invalidate(); }
+    const r6 = await X.exportScene(graph, { time: 0, thinnest: 0.1, region: REG });
+    check(!r6.ok && r6.status === 'needsDecision' && r6.needs.kind === 'regionEdge' && r6.needs.faces.includes('x max'), 'A finite shape that runs off the region is not exported until you decide, and the face is named', r6.reason);
+    const r6b = await X.exportScene(graph, { time: 0, thinnest: 0.1, region: REG, acknowledgeRegionEdge: true });
+    check(r6b.ok && r6b.report.edgeContact.touching && r6b.report.edgeContact.acknowledged && r6b.report.warnings.some(w => /cut there/.test(w)), 'With your confirmation it is exported, and the report says it was cut', r6b.report ? r6b.report.warnings.join(' | ') : r6b.reason);
+    { const b = H.make(); b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })); ev.invalidate(); }
+    const r7 = await X.exportScene(graph, { time: 0, thinnest: 0.1, region: REG });
+    check(r7.ok && r7.report.edgeContact.infiniteOnly && !r7.report.edgeContact.acknowledged && r7.report.warnings.some(w => /infinite shapes/.test(w)), 'An infinite plane needs no confirmation: it is cut and closed by design, and the report says so', r7.report ? r7.report.warnings.join(' | ') : r7.reason);
+    { const b = H.make(); b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })); b.send(b.add('sphere', { radius: 0.8 })); ev.invalidate(); }
+    const r8 = await X.exportScene(graph, { time: 0, thinnest: 0.1, region: REG });
+    check(!r8.ok && r8.status === 'needsDecision' && r8.needs.kind === 'regionEdge', 'A plane mixed with a finite shape asks for confirmation (the cautious answer until finite and infinite parts are separated)', r8.reason);
+
+    // the cap
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const r9 = await X.exportScene(graph, { time: 0, thinnest: 0.05, triangleCap: 3000 });
+    check(!r9.ok && r9.status === 'needsDecision' && r9.needs.kind === 'tooBig' && r9.needs.suggestedThinnest > 0.05, 'A file that would be over the cap is not started, and a thinnest feature that fits is suggested', r9.reason);
+    const r9b = r9.needs ? await X.exportScene(graph, { time: 0, thinnest: r9.needs.suggestedThinnest, triangleCap: 3000 }) : null;
+    check(!!r9b && r9b.ok && r9b.report.mesh.triangles <= 3000, 'With the suggested setting the export fits the cap', r9b ? (r9b.report ? `${r9b.report.mesh.triangles} triangles; ${H.failText(r9b)}` : r9b.reason) : 'no suggestion');
+
+    // strict mode, on a scene that stays "estimated" for good (a decoration on a tiling host)
+    H.estimatedScene();
+    const r10 = await X.exportScene(graph, { time: 0, thinnest: 0.1, strict: true });
+    check(!r10.ok && r10.status === 'needsDecision' && r10.needs.kind === 'strict', 'Strict mode refuses a scene that is only estimated', r10.reason);
+    const r10b = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    H.info(`the estimated scene exports as: ${H.failText(r10b)}`);
+    check(!!r10b.report && r10b.report.label !== 'proven' && r10b.report.warnings.some(w => /estimated|cannot be bounded/.test(w)), 'Without strict mode the same scene is exported, labelled as not proven, with a warning', r10b.report ? `${r10b.report.label}; ${r10b.report.warnings.slice(0, 2).join(' | ')}` : r10b.reason);
+
+    // cancel, time limit
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    let flag = false;
+    const r11 = await X.exportScene(graph, { time: 0, thinnest: 0.02, onProgress: () => { flag = true; }, shouldCancel: () => flag });
+    check(!r11.ok && r11.status === 'cancelled' && !r11.stl, 'Cancel stops the export and no file is produced', r11.status);
+    const r12 = await X.exportScene(graph, { time: 0, thinnest: 0.02, maxSearchMs: 30 });
+    check(!r12.ok && r12.status === 'incomplete' && /time limit/.test(r12.reason) && !r12.stl, 'A time limit stops the export, says so, and produces no file', r12.reason);
+
+    // a scene that changes with time
+    let sphereN;
+    { const b = H.make(); sphereN = b.add('sphere', { radius: 1.2 }); const n = b.add('noiseDisplaceNode', { amplitude: 0.2, frequency: 3, animated: 'yes', speed: 0.4, useMaskFromInput: 'no' }); b.link(sphereN, 'sdf', n, 'sdf'); b.send(n, 'result'); ev.invalidate(); }
+    const rT = await X.exportScene(graph, { time: 0.5, thinnest: 0.1 });
+    check(rT.ok && rT.report.time === 0.5 && rT.report.timeDependent.some(x => x.type === 'noiseDisplaceNode') && rT.report.warnings.some(w => /time 0\.5/.test(w)), 'An animated scene is exported at the time asked for, and the report names the time and the blocks that change', rT.report ? `${rT.report.warnings.join(' | ')}; ${H.failText(rT)}` : rT.reason);
+    const pT = X.exportScene(graph, { time: 0.5, thinnest: 0.1 });
+    const timer = setInterval(() => { ev.setTime(Math.random() * 5); ev.invalidate(); graph.updateNodeParam(sphereN.id, 'radius', 0.4 + Math.random()); }, 15);
+    const rT2 = await pT; clearInterval(timer);
+    check(rT2.ok && rT.ok && rT2.report.mesh.triangles === rT.report.mesh.triangles && rT2.report.provenance.construction.fingerprint === rT.report.provenance.construction.fingerprint, 'The live scene changing and being edited during an export does not change the result', `${rT2.report ? rT2.report.mesh.triangles : '-'} triangles in both`);
+
+    // features thinner than the setting
+    { const b = H.make(); b.send(H.BOX(b, 3, 3, 0.06, { posZ: 0.05 })); ev.invalidate(); }
+    const rP = await X.exportScene(graph, { time: 0, thinnest: 0.2 });
+    check(!rP.ok && rP.status === 'empty' && rP.suspicious && rP.suspicious.spotCount >= 1 && /thinner/.test(rP.reason), 'A plate that hides between the grid points is not silently exported as nothing: the answer names the thin-feature spots', rP.reason);
+    { const b = H.make(); b.send(H.BOX(b, 3, 3, 0.3, { posZ: 0.05 })); ev.invalidate(); }
+    const rP2 = await X.exportScene(graph, { time: 0, thinnest: 0.2 });
+    check(rP2.ok && rP2.report.suspicious.spotCount === 0 && !rP2.report.warnings.some(w => /thinner/.test(w)), 'A plate thicker than the setting exports with no thin-feature warning', rP2.report ? `${rP2.report.summary}; ${H.failText(rP2)}` : rP2.reason);
+
+    // the pre-flight alone
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const pf1 = await X.preflightExport(graph, { time: 0, thinnest: 0.1 });
+    check(pf1.ok && pf1.estimate.ok && pf1.thinnestBasis === 'chosen by you' && pf1.contact.touching === false && pf1.label === 'proven', 'The pre-flight reports the estimate, the label and the region edge without building anything', pf1.ok ? `about ${Math.round(pf1.estimate.triangles)} triangles (up to ${Math.round(pf1.estimate.trianglesHigh)})` : pf1.error);
+    const pf2 = await X.preflightExport(graph, { time: 0 });
+    check(pf2.ok && /default/.test(pf2.thinnestBasis) && pf2.thinnest > 0, 'Without a chosen setting the pre-flight suggests a thinnest feature and says where it comes from', pf2.ok ? `${H.round(pf2.thinnest)} (${pf2.thinnestBasis})` : pf2.error);
+
+    // the second opinion: honest meshes must agree
+    const soText = (so) => `${so.lines} lines, ${so.fieldCrossings} crossings of the scene, ${so.meshCrossings} of the mesh; disagreements: ${so.missing} missing, ${so.extra} extra, ${so.wrongDirection} wrong way; ${so.thinMissing} thin features missing (soft); tolerance ${H.round(so.tolerance)}${so.examples.length ? '; for example ' + JSON.stringify(so.examples.slice(0, 3)) : ''}; ${Math.round(so.elapsedMs)} ms`;
+    const HONEST = [
+      ['torus', (b) => b.send(b.add('torus', { majorRadius: 1.4, minorRadius: 0.45 })), {}],
+      ['box with sharp edges', (b) => b.send(H.BOX(b, 2, 1.4, 1.8, null)), {}],
+      ['twisted box', (b) => { const n = b.add('twistNode', { strength: 0.9 }); b.link(H.BOX(b, 1.2, 3, 1.2, { posX: 0.4 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, {}],
+      ['smooth union of a sphere and a turned box', (b) => { const n = b.add('rUnion', { smoothness: 8, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.1 }, { posX: 0.4 }), 'sdf', n, 'sdfA'); b.link(H.BOX(b, 1.6, 1.2, 1.4, { posX: -0.5, rotateZ: 0.4 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, {}],
+      ['gently noisy sphere', (b) => { const n = b.add('noiseDisplaceNode', { amplitude: 0.04, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdf'); b.send(n, 'result'); }, {}],
+      ['two separate spheres', (b) => { const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 0.8 }, { posX: -1.1 }), 'sdf', n, 'sdfA'); b.link(b.add('sphere', { radius: 0.8 }, { posX: 1.1 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); }, {}],
+      ['tilted plane, cut and closed', (b) => b.send(b.add('plane', { nx: 0.3, ny: 1, nz: 0.2, offset: 0.4 })), { region: REG }],
+      ['a wave on a sphere (the value changes faster than the distance)', (b) => { const s = b.add('sphere', { radius: 1.3 }), m = b.add('sinusoidalMapper', { a: 1, b: 4, c: 0, e: 0, animated: 'no' }); b.link(m, 'mapper', s, 'mapper'); b.send(s); }, {}],
+    ];
+    for (const [name, build, extra] of HONEST) {
+      { const b = H.make(); build(b); ev.invalidate(); }
+      const r = await X.exportScene(graph, { time: 0, thinnest: 0.1, ...extra }), so = r.report && r.report.secondOpinion;
+      check(r.ok && !!so && so.lines >= 300 && so.pass, `The second opinion agrees with the mesh: ${name}`, so ? soText(so) : `${r.status}: ${r.reason}; ${H.failText(r)}`);
+    }
+
+    // the second opinion: broken meshes must be caught
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    const pfB = await X.preflightExport(graph, { time: 0, thinnest: 0.1 }), srB = await X.searchSurface(pfB.capped, { thinnest: pfB.thinnest }), bmB = await X.buildMesh(pfB.capped, srB);
+    const PB = bmB.mesh.positions, IB = bmB.mesh.indices, TB = IB.length / 3, meshOf = (P, I) => ({ positions: P, indices: I, triangleCount: I.length / 3, vertexCount: P.length / 3 });
+    const cen = (t) => { const a = IB[3 * t] * 3, b = IB[3 * t + 1] * 3, c = IB[3 * t + 2] * 3; return [(PB[a] + PB[b] + PB[c]) / 3, (PB[a + 1] + PB[b + 1] + PB[c + 1]) / 3, (PB[a + 2] + PB[b + 2] + PB[c + 2]) / 3]; };
+    const soBase = X.secondOpinion(pfB.capped, srB, bmB.mesh);
+    const keep = []; let removed = 0;
+    for (let t = 0; t < TB; t++) { const [x, y] = cen(t); if (x > 0.5 && y > 0) { removed++; continue; } keep.push(IB[3 * t], IB[3 * t + 1], IB[3 * t + 2]); }
+    const soRem = X.secondOpinion(pfB.capped, srB, meshOf(PB, Uint32Array.from(keep)));
+    check(soBase.pass && removed > 100 && (soRem.missing > 0 || soRem.wrongDirection > 0) && !soRem.pass, 'A mesh with a patch of triangles removed is caught: the scene has surface the mesh lacks', `${removed} triangles removed: ${soText(soRem)}`);
+    const V0 = PB.length / 3, addPos = [], addIdx = [];
+    for (let t = 0; t < TB; t++) { const [, y] = cen(t); if (y > 1.0) for (let m = 0; m < 3; m++) { const v = IB[3 * t + m] * 3; addPos.push(PB[v] + 0.5, PB[v + 1], PB[v + 2]); addIdx.push(V0 + addPos.length / 3 - 1); } }
+    const P2 = new Float64Array(PB.length + addPos.length); P2.set(PB); P2.set(addPos, PB.length); const I2 = new Uint32Array(IB.length + addIdx.length); I2.set(IB); I2.set(addIdx, IB.length);
+    const soExt = X.secondOpinion(pfB.capped, srB, meshOf(P2, I2));
+    check(addIdx.length > 100 && soExt.extra > 0 && !soExt.pass, 'A mesh with an extra, displaced copy of a patch is caught: the mesh has surface the scene does not', `${addIdx.length / 3} triangles added: ${soText(soExt)}`);
+    const flip = Uint32Array.from(IB); let flipped = 0;
+    for (let t = 0; t < TB; t++) { const [, , z] = cen(t); if (z > 0.8) { const x = flip[3 * t + 1]; flip[3 * t + 1] = flip[3 * t + 2]; flip[3 * t + 2] = x; flipped++; } }
+    const soFlip = X.secondOpinion(pfB.capped, srB, meshOf(PB, flip));
+    check(flipped > 100 && soFlip.wrongDirection > 0 && !soFlip.pass, 'A mesh with a patch turned inside out is caught: the direction of the crossings is wrong', `${flipped} triangles turned: ${soText(soFlip)}`);
+
+    // a thin fin beside a wall: below the promise, so a warning (and a refusal only in strict mode)
+    { const b = H.make(); const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(H.BOX(b, 0.6, 3, 3, { posX: -1.5 }), 'sdf', n, 'sdfA'); b.link(H.BOX(b, 0.03, 2, 2, { posX: -1.12 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); ev.invalidate(); }
+    const rF = await X.exportScene(graph, { time: 0, thinnest: 0.2 }), soF = rF.report && rF.report.secondOpinion;
+    check(rF.ok && !!soF && soF.pass && soF.thinMissing >= 2 && rF.report.warnings.some(w => /thinner than the setting/.test(w) && /missing/.test(w)), 'A thin fin beside a wall (thinner than the setting, so allowed to be smoothed away) is reported as a warning: the report says it is missing and suggests a smaller setting', soF ? soText(soF) : `${rF.status}: ${rF.reason}`);
+    const rFs = await X.exportScene(graph, { time: 0, thinnest: 0.2, strict: true });
+    check(!rFs.ok && rFs.status === 'checksFailed' && /thin/i.test(rFs.reason), 'In strict mode the same fin makes the export refuse', `${rFs.status}: ${rFs.reason}`);
+    const rF2 = await X.exportScene(graph, { time: 0, thinnest: 0.05 });
+    check(rF2.ok && rF2.report.mesh.parts === 2 && rF2.report.secondOpinion.pass && rF2.report.secondOpinion.thinMissing === 0, 'With a thinnest feature of 0.05 the fin is part of the mesh (two parts: the wall and the fin), and the second opinion agrees', rF2.report ? `${rF2.report.summary}; ${soText(rF2.report.secondOpinion)}` : `${rF2.status}: ${rF2.reason}`);
+
+    // a tight shell: no triangle may cross another
+    { const b = H.make(); const n = b.add('rDifference', { smoothness: 0, maskFrom: 'none' }); b.link(b.add('sphere', { radius: 1.2 }), 'sdf', n, 'sdfA'); b.link(b.add('sphere', { radius: 1.08 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); ev.invalidate(); }
+    const rS = await X.exportScene(graph, { time: 0, thinnest: 0.1 });
+    if (rS.ok) { const si = H.countSelfIntersections(rS.mesh, 0.1); check(si.count === 0 && si.tested > 1000, 'A shell only 1.2 cells thick exports without any triangle crossing another (checked by brute force)', `${rS.report.mesh.triangles} triangles, ${si.tested} pairs of nearby triangles tested, ${si.count} crossings`); }
+    else check(false, 'A shell only 1.2 cells thick exports without any triangle crossing another (checked by brute force)', `${rS.status}: ${rS.reason}; ${H.failText(rS)}`);
+
+    // your lamp
+    if (H.ctx.lampFile && H.ctx.heavy) {
+      const API = H.API; H.make();
+      const imp = await API.importSTLAsNode(await H.ctx.lampFile.arrayBuffer(), { name: H.ctx.lampFile.name, upAxis: 'Z' }); H.check(imp.ok, 'Your lamp imports');
+      if (imp.ok) {
+        const srcV = H.meshVolume(imp.node), seen = new Set(), t0 = performance.now();
+        const rL = await X.exportScene(graph, { time: 0, onProgress: (p) => seen.add(p.stage) }), secs = Math.round((performance.now() - t0) / 1000);
+        if (rL.report) { H.info(`your lamp: ${rL.report.summary}; ${secs} s; timings ${JSON.stringify(Object.fromEntries(Object.entries(rL.report.timings).map(([k, v]) => [k, Math.round(v)])))}`); rL.report.warnings.forEach(w => H.info(`your lamp, report: ${w}`)); }
+        check(rL.ok && rL.report.label === 'proven' && rL.report.mesh.closed && rL.report.mesh.manifold && rL.report.mesh.parts === 2 && !rL.report.edgeContact.touching && rL.report.checks.every(c => c.pass), 'Your lamp exports with the defaults: proven, closed, a proper surface, two parts, away from the region edge, every check passed', rL.report ? `${rL.report.summary}; ${H.failText(rL)}` : rL.reason);
+        check(rL.ok && within(rL.report.mesh.volume, srcV, 0.05 * srcV) && !!rL.stl && rL.stl.byteLength === 84 + 50 * rL.report.mesh.triangles && seen.has('search') && seen.has('build'), 'Your lamp: the volume matches the source mesh, the STL has the expected size, and progress was reported for both stages', rL.ok ? `exported ${rL.report.mesh.volume}, source ${srcV.toFixed(4)}; ${(rL.stl.byteLength / 1048576).toFixed(1)} MB` : rL.reason);
+      }
+    }
+  } });
+
+  // ═════════════ the file orientation (Z up) ═════════════
+  add('frame', 'Export file orientation (Z up)', { run: async (H) => {
+    const { graph, ev, X, check, within } = H;
+    { const b = H.make(); b.send(H.BOX(b, 2, 1, 3, null)); ev.invalidate(); }
+    const rI = await X.exportScene(graph, { time: 0, thinnest: 0.1 }), sI = rI.stl ? H.parseSTL(rI.stl) : null;
+    check(rI.ok && !!sI && within(sI.ext(0), 2, 0.01) && within(sI.ext(1), 1, 0.01) && within(sI.ext(2), 3, 0.01) && within(sI.vol, 6, 0.1) && !/zup/.test(sI.header), "Called directly, the export defaults to Isoline's own frame (x 2, y 1, z 3), with a positive volume and no orientation tag", sI ? `extents ${[0, 1, 2].map(a => sI.ext(a).toFixed(3))}, volume ${sI.vol.toFixed(3)}, header "${sI.header}"` : rI.reason);
+    const rZ = await X.exportScene(graph, { time: 0, thinnest: 0.1, frame: 'zup' }), sZ = rZ.stl ? H.parseSTL(rZ.stl) : null;
+    check(rZ.ok && !!sZ && within(sZ.ext(0), 2, 0.01) && within(sZ.ext(1), 3, 0.01) && within(sZ.ext(2), 1, 0.01), 'With Z up the file is turned: x stays 2, y becomes the old depth (3), z becomes the old height (1)', sZ ? `extents ${[0, 1, 2].map(a => sZ.ext(a).toFixed(3))}` : rZ.reason);
+    check(!!sZ && !!sI && within(sZ.vol, sI.vol, 0.01) && sZ.vol > 0 && sZ.checked > 100 && sZ.bad <= 0.005 * sZ.checked, 'The turned file keeps its volume and its orientation: same positive volume, and the stored normals still follow the triangle winding', sZ ? `volume ${sZ.vol.toFixed(3)}; ${sZ.bad} of ${sZ.checked} sampled normals off` : '-');
+    check(!!sZ && /^Isoline export v1 fp=[0-9a-f]{8} .* proven zup$/.test(sZ.header) && rZ.report.settings.frame === 'zup' && rZ.report.provenance.frameKey === 'zup' && /Z up/.test(rZ.report.provenance.frame), 'The header, the report settings and the provenance all say the file is Z up', sZ ? `header "${sZ.header}"` : '-');
+    check(rZ.ok && rI.ok && rZ.report.provenance.construction.fingerprint === rI.report.provenance.construction.fingerprint && rZ.report.mesh.triangles === rI.report.mesh.triangles && rZ.report.checks.every(c => c.pass), 'Both orientations are the same construction and the same mesh (same fingerprint and triangle count), and every check passes', `${rZ.report ? rZ.report.mesh.triangles : '-'} triangles`);
+    const bb = H.bbox(rZ.mesh);
+    check(within(bb.hi[1] - bb.lo[1], 1, 0.01) && within(bb.hi[2] - bb.lo[2], 3, 0.01), "The mesh kept in the app stays in Isoline's frame even when the file is Z up (the checks ran on it)", `y extent ${(bb.hi[1] - bb.lo[1]).toFixed(3)}, z extent ${(bb.hi[2] - bb.lo[2]).toFixed(3)}`);
+    { const b = H.make(); b.send(b.add('sphere', { radius: 0.8 }, { posX: 0.5, posY: 1.0, posZ: -0.7 })); ev.invalidate(); }
+    const rS = await X.exportScene(graph, { time: 0, thinnest: 0.1, frame: 'zup' }), sS = rS.stl ? H.parseSTL(rS.stl) : null;
+    check(rS.ok && !!sS && within(sS.mid(0), 0.5, 0.02) && within(sS.mid(1), 0.7, 0.02) && within(sS.mid(2), 1.0, 0.02), "The turn goes the right way: a sphere at (0.5, 1.0, -0.7) lands at (0.5, 0.7, 1.0), so Isoline's up becomes Z", sS ? `centre (${[0, 1, 2].map(a => sS.mid(a).toFixed(3))})` : rS.reason);
+    const rBad = await X.exportScene(graph, { time: 0, thinnest: 0.1, frame: 'sideways' });
+    check(!rBad.ok && rBad.status === 'refused' && /Unknown export frame/.test(rBad.reason), 'An unknown orientation is refused with a clear message', rBad.reason);
+    { const b = H.make(); const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(H.BOX(b, 0.6, 3, 3, { posX: -1.5 }), 'sdf', n, 'sdfA'); b.link(H.BOX(b, 0.03, 2, 2, { posX: -1.12 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); ev.invalidate(); }
+    const rF = await X.exportScene(graph, { time: 0, thinnest: 0.2, strict: true, frame: 'zup' }), forced = rF.buildFile ? rF.buildFile() : null, sF = forced ? H.parseSTL(forced) : null;
+    check(rF.status === 'checksFailed' && !!sF && sF.n === rF.report.mesh.triangles && /zup$/.test(sF.header) && sF.vol > 0, 'The "download anyway" file of a failed export is turned too', sF ? `header "${sF.header}", volume ${sF.vol.toFixed(3)}` : `${rF.status}: ${rF.reason}`);
+    // the window starts on Z up
+    const NC = H.NC;
+    { const b = H.make(); b.send(H.BOX(b, 2, 1, 3, null)); ev.invalidate(); }
+    NC._lastExportFrame = undefined; NC._openExportDialog({});
+    let st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && !!H.q('frame') && H.q('frame').value === 'zup', 'The export window has a file-orientation choice, and it starts on Z up', `${st}; ${H.q('frame') && H.q('frame').value}`);
+    H.setInput(H.q('thinnest'), 0.1); H.q('export').click(); st = await H.waitState(H.finished);
+    let dl = H.q('download');
+    check(st === 'done' && !!dl && /^isoline-[0-9a-f]{8}-zup\.stl$/.test(dl.download), 'Exporting with the window as it opens gives a Z-up file, and the file name says so', dl ? dl.download : st);
+    let info = await H.readFile(dl);
+    check(!!info && / zup$/.test(info.header) && within(info.ext(1), 3, 0.01) && within(info.ext(2), 1, 0.01), 'The downloaded file really is turned (y 3, z 1) and its header says zup', info ? `extents ${[0, 1, 2].map(a => info.ext(a).toFixed(3))}; "${info.header}"` : 'no file');
+    H.setInput(H.q('frame'), 'isoline'); H.q('export').click(); st = await H.waitState(H.finished); dl = H.q('download'); info = await H.readFile(dl);
+    check(st === 'done' && !!dl && /^isoline-[0-9a-f]{8}\.stl$/.test(dl.download) && !!info && !/zup/.test(info.header) && within(info.ext(1), 1, 0.01) && within(info.ext(2), 3, 0.01), "Choosing Isoline's own frame gives the unturned file (y 1, z 3) with a plain name and header", dl && info ? `${dl.download}; extents ${[0, 1, 2].map(a => info.ext(a).toFixed(3))}` : st);
+    await H.closeDlg(); NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    check(!!H.q('frame') && H.q('frame').value === 'isoline', 'The window remembers the orientation you chose', H.q('frame') ? H.q('frame').value : 'no select');
+    await H.closeDlg(); NC._lastExportFrame = undefined; NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    check(!!H.q('frame') && H.q('frame').value === 'zup', 'A fresh session starts on Z up again', H.q('frame') ? H.q('frame').value : 'no select');
+    await H.closeDlg(); NC._lastExportFrame = undefined;
+  } });
+
+  // ═════════════ the export window ═════════════
+  add('dialog', 'Export window (dialog)', { run: async (H) => {
+    const { graph, ev, X, NC, check, q, txt } = H;
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 }, { posX: 0.3, posY: -0.2 })); ev.invalidate(); }
+    NC._lastExportFrame = undefined; NC._openExportDialog({});
+    check(!!H.dlg(), 'The export window opens');
+    let st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && /Proven/.test(txt()) && /triangles/.test(txt()) && parseFloat(q('thinnest').value) > 0 && parseFloat(q('region-min').value) < parseFloat(q('region-max').value), 'On opening it checks the scene and fills in a thinnest feature, the region, the label and the estimate', `${st}; thinnest ${q('thinnest') && q('thinnest').value}; region ${q('region-min') && q('region-min').value} to ${q('region-max') && q('region-max').value}`);
+    NC._openExportDialog({}); check(document.querySelectorAll('#nc-export-dialog').length === 1, 'Opening it a second time does not open another');
+    check(q('time') && q('time').closest('[data-role="time-row"]').style.display === 'none', 'The time field is hidden for a scene that does not change with time');
+    H.setInput(q('thinnest'), 0.1); q('update').click(); st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && /thinnest feature kept is 0\.1/.test(txt()), 'Update the estimate uses the thinnest feature you typed', txt().slice(0, 200));
+    q('export').click();
+    check(H.stateOf() === 'running' && q('cancel').style.display !== 'none', 'Export shows that it is running, with a Cancel button');
+    st = await H.waitState(H.finished); const sum = q('summary') ? q('summary').textContent : '';
+    check(st === 'done' && /proven/.test(sum) && /1 part/.test(sum) && !!q('chip') && !!q('copy-report'), 'The result shows a summary, the label, and the copy-report button', `${st}: ${sum}`);
+    const dl = q('download');
+    check(!!dl && /^isoline-[0-9a-f]{8}(-zup)?\.stl$/.test(dl.download) && /^blob:/.test(dl.href), 'A download link with a fingerprint in its name is offered', dl ? dl.download : 'no link');
+    let buf = null; try { buf = dl ? await (await fetch(dl.href)).arrayBuffer() : null; } catch (e) { /* reported below */ }
+    const dv = buf && new DataView(buf), tri = dv ? dv.getUint32(80, true) : -1; let hdr = ''; if (dv) for (let i = 0; i < 80 && dv.getUint8(i) !== 0; i++) hdr += String.fromCharCode(dv.getUint8(i));
+    check(!!buf && tri > 1000 && buf.byteLength === 84 + 50 * tri && hdr.startsWith('Isoline export v1 fp=') && dl && hdr.includes(dl.download.slice(8, 16)), 'The downloaded file has exactly the right size, and its header carries the same fingerprint as its name', `${buf ? buf.byteLength : '-'} bytes, ${tri} triangles, header "${hdr}"`);
+    await H.closeDlg(); check(!H.dlg(), 'The close button closes the window');
+
+    // one block, from the export panel
+    let sph; { const b = H.make(); sph = b.add('sphere', { radius: 1.0 }); b.send(sph); ev.invalidate(); } await H.sleep(120);
+    NC._setSelected(null); NC._toggleExportPanel(document.body);
+    check(!!document.getElementById('nc-export-panel') && ![...document.querySelectorAll('#nc-export-panel button')].some(b => /selected block/.test(b.textContent)), 'With nothing selected the export panel offers no "just the selected block" row');
+    NC._toggleExportPanel(document.body); NC._setSelected(sph.id); NC._toggleExportPanel(document.body);
+    const rowBtn = [...document.querySelectorAll('#nc-export-panel button')].find(b => /selected block/.test(b.textContent));
+    check(!!rowBtn && rowBtn.textContent.includes(`#${sph.id}`), 'With a card selected the export panel offers "Export just the selected block"', rowBtn ? rowBtn.textContent : 'no row');
+    if (rowBtn) rowBtn.click(); st = await H.waitState(['ready', 'error']);
+    check(!!H.dlg() && st === 'ready' && q('what').value === String(sph.id), 'That row opens the window with that block chosen', `${st}; chosen ${q('what') && q('what').value}`);
+    await H.closeDlg(); NC._setSelected(null);
+
+    // a shape that runs off the region: a decision with buttons
+    { const b = H.make(); b.send(b.add('sphere', { radius: 2.0 }, { posX: 0.8 })); ev.invalidate(); }
+    NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    H.setInput(q('region-min'), -2.2); H.setInput(q('region-max'), 2.2); H.setInput(q('thinnest'), 0.1); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'decision' && /x max/.test(txt()) && !!q('decision-cut') && !!q('decision-enlarge'), 'A shape cut off at the region edge shows the reason and two buttons, and exports nothing yet', `${st}: ${txt().slice(0, 200)}`);
+    q('decision-enlarge').click(); check(parseFloat(q('region-min').value) < -3 && parseFloat(q('region-max').value) > 3, 'The enlarge button widens the region by a quarter on each side', `${q('region-min').value} to ${q('region-max').value}`);
+    st = await H.waitState(['ready', 'error']); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'done' && /proven/.test(q('summary').textContent) && !!q('download'), 'With the larger region the export goes through', st);
+    await H.closeDlg(); NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    H.setInput(q('region-min'), -2.2); H.setInput(q('region-max'), 2.2); H.setInput(q('thinnest'), 0.1); q('export').click(); await H.waitState(H.finished);
+    if (q('decision-cut')) q('decision-cut').click(); st = await H.waitState(H.finished);
+    check(st === 'done' && /cut there/.test(txt()) && !!q('download'), 'The "export it cut off" button exports it, and the report says it was cut', `${st}: ${txt().slice(0, 160)}`);
+    await H.closeDlg();
+
+    // too big for the cap
+    { const b = H.make(); b.send(b.add('sphere', { radius: 0.3 })); ev.invalidate(); }
+    NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    H.setInput(q('thinnest'), 0.002); q('update').click(); await H.waitState(['ready', 'error']); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'decision' && /more than the cap/.test(txt()) && !!q('decision-suggested') && !!q('decision-cap'), 'A file over the cap is not started: the window explains and offers a suggested setting and a higher cap', `${st}: ${txt().slice(0, 200)}`);
+    q('decision-suggested').click(); st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && parseFloat(q('thinnest').value) > 0.002, 'The suggested-setting button fills in the suggestion and checks again', `thinnest now ${q('thinnest').value}`);
+    H.setInput(q('thinnest'), 0.002); q('update').click(); await H.waitState(['ready', 'error']); q('export').click(); await H.waitState(H.finished);
+    if (q('decision-cap')) q('decision-cap').click(); st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && q('cap').value === '10000000', 'The higher-cap button raises the cap to 10 million and checks again', `cap ${q('cap').value}`);
+    await H.closeDlg();
+
+    // strict mode, on a scene that stays "estimated" for good
+    H.estimatedScene(); NC._openExportDialog({}); await H.waitState(['ready', 'error']);
+    check(/Estimated|Not guaranteed/.test(txt()), 'A scene with a decoration on a tiling host is labelled "Estimated" (or "Not guaranteed") in the window', txt().slice(0, 160));
+    H.setInput(q('thinnest'), 0.1); q('strict').checked = true; q('strict').dispatchEvent(new Event('change', { bubbles: true })); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'decision' && /Strict mode/.test(txt()) && !!q('decision-strict-off'), 'Strict mode refuses it and offers to export without strict mode', `${st}: ${txt().slice(0, 160)}`);
+    q('decision-strict-off').click(); st = await H.waitState(H.finished);
+    check(!!q('summary') && /estimated|notGuaranteed/i.test(q('summary').textContent), 'Without strict mode it exports, labelled as not proven', `${st}: ${q('summary') && q('summary').textContent}`);
+    await H.closeDlg();
+
+    // a scene that changes with time
+    { const b = H.make(); const s = b.add('sphere', { radius: 1.2 }), n = b.add('noiseDisplaceNode', { amplitude: 0.2, frequency: 3, animated: 'yes', speed: 0.4, useMaskFromInput: 'no' }); b.link(s, 'sdf', n, 'sdf'); b.send(n, 'result'); ev.invalidate(); }
+    NC._openExportDialog({}); st = await H.waitState(['ready', 'error']);
+    check(st === 'ready' && q('time-row').style.display !== 'none' && Number.isFinite(parseFloat(q('time').value)), 'For a scene that changes with time the window shows a time field with the live time in it', `${st}; time ${q('time') && q('time').value}`);
+    H.setInput(q('thinnest'), 0.1); H.setInput(q('time'), 0.5); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'done' && /time 0\.5/.test(txt()) && /-t0\.50(-zup)?\.stl$/.test(q('download') ? q('download').download : ''), 'The export is made at the time you typed, the report names it, and so does the file name', `${st}; ${q('download') ? q('download').download : 'no link'}`);
+    await H.closeDlg();
+
+    // cancel, an unexportable scene, the Escape key
+    { const b = H.make(); b.send(b.add('sphere', { radius: 1.2 })); ev.invalidate(); }
+    NC._openExportDialog({}); await H.waitState(['ready', 'error']); H.setInput(q('thinnest'), 0.02); q('export').click(); await H.sleep(50); q('cancel').click(); st = await H.waitState(H.finished);
+    check(st === 'cancelled' && /Cancelled/.test(txt()) && !q('download'), 'Cancel stops the export and offers no file', st); await H.closeDlg();
+    graph.clear(); ev.invalidate(); NC._openExportDialog({}); st = await H.waitState(['ready', 'error']);
+    check(st === 'error' && /Output/.test(txt()), 'A scene that cannot be exported shows the reason, not a crash', `${st}: ${txt().slice(0, 120)}`);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await H.sleep(40);
+    check(!H.dlg(), 'The Escape key closes the window');
+
+    // checks that fail: the file is offered only as "download anyway"
+    { const b = H.make(); const n = b.add('rUnion', { smoothness: 0, maskFrom: 'none' }); b.link(H.BOX(b, 0.6, 3, 3, { posX: -1.5 }), 'sdf', n, 'sdfA'); b.link(H.BOX(b, 0.03, 2, 2, { posX: -1.12 }), 'sdf', n, 'sdfB'); b.send(n, 'result'); ev.invalidate(); }
+    NC._openExportDialog({}); await H.waitState(['ready', 'error']); H.setInput(q('thinnest'), 0.2); q('strict').checked = true; q('strict').dispatchEvent(new Event('change', { bubbles: true })); q('export').click(); st = await H.waitState(H.finished);
+    check(st === 'failed' && !q('download') && !!q('download-forced') && /do not trust/.test(txt()) && /thin/i.test(txt()), 'When checks fail there is no normal download: only a clearly labelled "download anyway", and the failed check is shown', `${st}: ${txt().slice(0, 200)}`);
+    const rr = await X.exportScene(graph, { time: 0, thinnest: 0.2, strict: true }), forced = rr.buildFile ? rr.buildFile() : null;
+    check(rr.status === 'checksFailed' && !!forced && forced.byteLength === 84 + 50 * rr.report.mesh.triangles, 'The forced file is a complete, correctly sized STL', forced ? `${forced.byteLength} bytes` : 'no buildFile');
+    await H.closeDlg();
+  } });
+
+
+
+  // ═════════════ imported models through the whole workflow ═════════════
+  add('workflow', 'Imported models: card, Vary, Freeze, Emboss, Macro, three views', { lamp: true, run: async (H) => {
+    const { sm, NC, graph, ev, API, X, check, sleep } = H, EXPORT = H.EXPORT;
+    // the toolbar, with no helper called
+    await H.sub('toolbar', async () => {
+      graph.clear(); ev.invalidate(); sm._ensureOutputNode(); await sleep(300);
+      check(NC._composeBtn.disabled && NC._renderModeBtn.disabled, 'With nothing in the scene the Render and mode-switch buttons are greyed (as designed)', `Render ${NC._composeBtn.disabled ? 'greyed' : 'enabled'}, mode button ${NC._renderModeBtn.disabled ? 'greyed' : 'enabled'}`);
+      const events = []; const un = graph.onChange((e) => events.push(typeof e === 'string' ? e : (e && e.type) || '?'));
+      await API.importSTLAsNode(H.tetra, { name: 'toolbar-test.stl', upAxis: 'Z' }); await sleep(1200); if (typeof un === 'function') un();
+      H.info(`graph events during the import: ${events.join(', ') || 'none'}`);
+      check(!NC._composeBtn.disabled && !NC._renderModeBtn.disabled && NC._graphStatusLabel.style.display === 'none', 'Right after importing a model, with no helper called, the Render and mode-switch buttons turn on by themselves and the warning label goes away', `Render ${NC._composeBtn.disabled ? 'GREYED' : 'enabled'}, mode button ${NC._renderModeBtn.disabled ? 'GREYED' : 'enabled'}, label "${NC._graphStatusLabel.style.display === 'none' ? 'hidden' : NC._graphStatusLabel.textContent}"`);
+    });
+    // the card, and the plain model in all three views
+    await H.sub('card', async () => {
+      const imp = await H.freshImport(), id = imp.node.id, assetId = imp.node.params.assetId;
+      check(imp.ok && !!H.cardOf(id), 'An imported model has a card');
+      await H.viewInAllModes('the plain imported model');
+      const before = await X.exportScene(graph, EXPORT), t0 = graph.nodes.get(id).transform.posX ?? 0, target = Math.round((t0 + 0.5) / 0.25) * 0.25;
+      const sl = H.cardOf(id).querySelector('[data-transform-field="posX"]'); sl.value = String(target); sl.dispatchEvent(new Event('input', { bubbles: true })); await sleep(300);
+      check(Math.abs(graph.nodes.get(id).transform.posX - target) < 1e-9, 'Dragging the card\'s Transform X slider changes the model\'s position', `posX ${t0} -> ${graph.nodes.get(id).transform.posX}`);
+      const after = await X.exportScene(graph, EXPORT);
+      if (H.okExport(before) && H.okExport(after)) { const cb = H.bbox(before.mesh).mid, ca = H.bbox(after.mesh).mid, want = target - t0; check(Math.abs(ca[0] - cb[0] - want) < 0.06 && Math.abs(ca[1] - cb[1]) < 0.06 && Math.abs(ca[2] - cb[2]) < 0.06, 'The exported mesh has moved by the same amount (and not in the other directions)', `moved ${(ca[0] - cb[0]).toFixed(3)} in x (wanted ${want}), ${(ca[1] - cb[1]).toFixed(3)} in y, ${(ca[2] - cb[2]).toFixed(3)} in z`); }
+      else check(false, 'The exported mesh has moved by the same amount', `${H.failText(before)} | ${H.failText(after)}`);
+      NC._setSelected(id); if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })); await sleep(300);
+      check(!graph.nodes.has(id) && !H.cardOf(id), 'The Delete key removes the selected imported model and its card');
+      NC._performUndo(); await sleep(300);
+      check(graph.nodes.has(id) && graph.nodes.get(id).params.assetId === assetId && !!H.cardOf(id), 'Ctrl+Z brings it back, with the same mesh', graph.nodes.has(id) ? '' : 'not restored');
+      const origConfirm = window.confirm; window.confirm = () => true; const el = H.cardOf(id); if (el) el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); window.confirm = origConfirm; await sleep(300);
+      check(!graph.nodes.has(id) && !H.cardOf(id), 'Right-clicking the card (and confirming) removes the imported model');
+      NC._performUndo(); await sleep(300);
+      check(graph.nodes.has(id) && !!H.cardOf(id), 'Undo brings that back too');
+    });
+    // Vary: noise, wave, morph
+    await H.sub('noise', async () => {
+      const imp = await H.freshImport(), id = imp.node.id; NC._setSelected(id); NC._addVaryNoise(); await sleep(300); H.dropToast();
+      const noise = H.byType('noiseDisplaceNode'), out = sm._ensureOutputNode();
+      check(!!noise && (graph.getOutgoingEdges(id, 'sdf') || []).some(e => e.toNode === noise.id) && (graph.getAllIncomingEdges(out.id, 'sdf') || []).some(e => e.fromNode === noise.id), 'Vary > Noise on the selected imported model creates a Noise block and chains it between the model and the Output');
+      if (noise) graph.updateNodeParam(noise.id, 'amplitude', 0.05); ev.invalidate();
+      await H.viewInAllModes('the imported model with noise');
+      const r = await X.exportScene(graph, EXPORT); check(H.okExport(r) && r.report.label === 'proven', 'The noisy imported model exports: closed, a proper surface, every check passed, proven', H.failText(r));
+    });
+    await H.sub('wave', async () => {
+      const imp = await H.freshImport(), id = imp.node.id; NC._setSelected(id); NC._addVaryWave(); await sleep(300); H.dropToast();
+      const me = graph.getAllIncomingEdges(id, 'mapper') || [];
+      check(me.length >= 1 && graph.nodes.get(me[0].fromNode).type === 'sinusoidalMapper', 'Vary > Wave attaches a wave mapper to the imported model'); ev.invalidate();
+      await H.viewInAllModes('the imported model with a wave');
+      const r = await X.exportScene(graph, EXPORT); check(H.okExport(r) && r.report.label === 'proven', 'The imported model with a wave exports with every check passed, proven', H.failText(r));
+    });
+    await H.sub('morph', async () => {
+      const imp = await H.freshImport(), id = imp.node.id; NC._setSelected(id); NC._addVaryMorph(); await sleep(300); H.dropToast();
+      const morph = H.byType('morphBlend');
+      check(!!morph && (graph.getOutgoingEdges(id, 'sdf') || []).some(e => e.toNode === morph.id && e.toPort === 'sdfA'), 'Vary > Morph puts the imported model into the Morph block\'s first input');
+      if (morph) { const s = graph.addNode('sphere', { radius: 1.2 }, { x: 0, y: 0 }); graph.addEdge(s.id, 'sdf', morph.id, 'sdfB'); } ev.invalidate();
+      await H.viewInAllModes('the imported model morphed toward a sphere');
+      const r = await X.exportScene(graph, EXPORT); check(H.okExport(r) && r.report.label === 'proven', 'A morph between the imported model and a sphere exports with every check passed, proven', H.failText(r));
+    });
+    // Freeze (Vary)
+    await H.sub('freeze', async () => {
+      const imp = await H.freshImport(), id = imp.node.id; NC._setSelected(id); NC._addVaryNoise(); await sleep(300); H.dropToast();
+      const noise = H.byType('noiseDisplaceNode'); graph.updateNodeParam(noise.id, 'amplitude', 0.15); ev.invalidate();
+      NC._toggleFreezeVaryNode(noise.id); await sleep(300); H.dropToast();
+      const e1 = await X.exportScene(graph, { ...EXPORT, time: 0.5 }), e2 = await X.exportScene(graph, { ...EXPORT, time: 2.5 });
+      check(graph.nodes.get(noise.id).params.animated === 'yes' && H.okExport(e1) && H.okExport(e2) && e1.report.timeDependent.some(x => x.type === 'noiseDisplaceNode') && e2.report.time === 2.5, 'While the noise is varying, an export at a chosen time names the time and the block that changes', e1.report ? e1.report.warnings.join(' | ') : H.failText(e1));
+      NC._toggleFreezeVaryNode(noise.id); await sleep(300); H.dropToast();
+      check(graph.nodes.get(noise.id).params.animated === 'no', 'Freeze stops the variation');
+      const f1 = await X.exportScene(graph, { ...EXPORT, time: 0.5 }), f2 = await X.exportScene(graph, { ...EXPORT, time: 2.5 });
+      check(H.okExport(f1) && H.okExport(f2) && f1.report.timeDependent.length === 0 && f1.report.mesh.triangles === f2.report.mesh.triangles && f1.report.mesh.volume === f2.report.mesh.volume && f1.report.provenance.construction.fingerprint === f2.report.provenance.construction.fingerprint, 'Once frozen, exports made at different times are identical (same triangles, same volume, same fingerprint) and nothing is listed as time-dependent', f1.report && f2.report ? `${f1.report.mesh.triangles} vs ${f2.report.mesh.triangles} triangles; time-dependent: ${f1.report.timeDependent.length}` : H.failText(f1));
+      await H.viewInAllModes('the imported model with its noise frozen');
+    });
+    // Emboss
+    await H.sub('emboss', async () => {
+      const imp = await H.freshImport(), id = imp.node.id, base = await X.exportScene(graph, EXPORT);
+      check(H.okExport(base), 'The plain imported model exports (the reference for the emboss)', H.failText(base)); if (!H.okExport(base)) return;
+      H.showOnly(graph.nodes.get(id)); const f0 = ev.getRootSDF(), anchor = H.surfaceAnchor(f0), guest = graph.addNode('sphere', { radius: 0.4 }, { x: 0, y: 0 });
+      H.addEmbed(graph.nodes.get(id), guest, anchor, 'emboss');
+      const fe = ev.getRootSDF(), p1 = { x: anchor.x, y: anchor.y + 0.02, z: anchor.z }, p2 = { x: anchor.x, y: anchor.y + 0.05, z: anchor.z };
+      check(fe(p1) < f0(p1) - 0.05 || fe(p2) < f0(p2) - 0.05, 'An emboss with the imported model as its host adds material at the anchor');
+      await H.viewInAllModes('the imported model with an emboss');
+      const r = await X.exportScene(graph, EXPORT);
+      check(H.okExport(r) && r.report.label === 'proven', 'The embossed imported model exports with every check passed, proven', H.failText(r));
+      check(H.okExport(r) && r.report.mesh.volume - base.report.mesh.volume > 0.1, 'The exported mesh really contains the bump (its volume has grown)', r.report ? `volume ${base.report.mesh.volume} -> ${r.report.mesh.volume}` : H.failText(r));
+    });
+    // the Macro chain: import two models, morph, freeze, keep working
+    await H.sub('macro', async () => {
+      graph.clear(); ev.invalidate(); sm._ensureOutputNode();
+      const a = (await API.importSTLAsNode(H.tetra, { name: 'macro-a.stl', upAxis: 'Z' })).node, b = (await API.importSTLAsNode(H.tetraB, { name: 'macro-b.stl', upAxis: 'Z' })).node, out = H.clearOutputEdges();
+      const morph = graph.addNode('morphBlend', { t: 0.5, animated: 'no' }, { x: 0, y: 0 });
+      graph.addEdge(a.id, 'sdf', morph.id, 'sdfA'); graph.addEdge(b.id, 'sdf', morph.id, 'sdfB'); graph.addEdge(morph.id, 'result', out.id, 'sdf'); ev.invalidate(); await sleep(300);
+      const e0 = await X.exportScene(graph, EXPORT);
+      check(H.okExport(e0) && e0.report.label === 'proven', 'Two imported models morphed halfway export with every check passed, proven', H.failText(e0)); if (!H.okExport(e0)) return;
+      const fp0 = e0.report.provenance.construction.fingerprint, tri0 = e0.report.mesh.triangles;
+      let frozen = null; try { frozen = sm.freezeNode(morph.id, { resolution: 24 }); if (frozen && typeof frozen.then === 'function') frozen = await frozen; } catch (e) { frozen = { error: e.message }; }
+      check(!!graph.nodes.get(morph.id) && !!graph.nodes.get(morph.id)._macro, 'Freezing the morph of the two imported models creates a macro on it', frozen && frozen.error ? frozen.error : 'a macro was created'); ev.invalidate();
+      const aF = X.analyzeField(graph, ev, { time: 0, region: H.R });
+      check(aF.ok && aF.label === 'estimated', 'In the live scene the frozen part is labelled "estimated" (it is a baked grid)', `label ${aF.label}`);
+      const e1 = await X.exportScene(graph, EXPORT);
+      check(H.okExport(e1) && e1.report.label === 'proven' && e1.report.provenance.construction.fingerprint === fp0 && e1.report.mesh.triangles === tri0, 'The export of the frozen morph is made from its live construction: identical to the export before freezing (same fingerprint, same triangles), and proven', e1.report ? `${e1.report.mesh.triangles} vs ${tri0} triangles; fingerprints ${e1.report.provenance.construction.fingerprint === fp0 ? 'equal' : 'different'}; ${H.failText(e1)}` : H.failText(e1));
+      await H.viewInAllModes('the frozen morph of two imported models');
+      const anchor = H.surfaceAnchor(ev.getRootSDF()); if (!anchor) { check(false, 'An anchor point on the frozen morph could not be found'); return; }
+      const g = graph.addNode('sphere', { radius: 0.4 }, { x: 0, y: 0 }); H.addEmbed(graph.nodes.get(morph.id), g, anchor, 'emboss');
+      await H.viewInAllModes('the frozen morph with an emboss on top');
+      const e2 = await X.exportScene(graph, EXPORT);
+      check(H.okExport(e2) && e2.report.label === 'proven', 'An emboss on top of the frozen morph exports with every check passed, proven', H.failText(e2));
+      const P = window._persistence, sceneName = 'isoline-suite-test-' + Date.now(); let saved = null, loaded = null;
+      const serBefore = JSON.parse(JSON.stringify(graph.serialize())), evs = {}; let firstAdd = null;
+      if (P && typeof P.saveScene === 'function' && typeof P.loadScene === 'function') {
+        saved = await P.saveScene(graph, sceneName, { renderMode: sm.renderMode }); graph.clear(); ev.invalidate();
+        const un = graph.onChange((e) => { evs[e] = (evs[e] || 0) + 1; if (e === 'nodeAdded' && !firstAdd) firstAdd = new Error().stack.split('\n').slice(2, 8).map(s => s.trim()).join(' <- '); });
+        loaded = await P.loadScene(sceneName, graph); ev.invalidate(); await sleep(400); if (typeof un === 'function') un();
+        const serAfter = JSON.parse(JSON.stringify(graph.serialize())), dif = [];
+        const walk = (a, b, path) => { if (dif.length >= 12 || a === b || path.endsWith('.uiPos')) return; if (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 1e-12) return; if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') { dif.push(`${path}: ${JSON.stringify(a)} -> ${JSON.stringify(b)}`.slice(0, 120)); return; } new Set([...Object.keys(a), ...Object.keys(b)]).forEach(k => walk(a[k], b[k], `${path}.${k}`)); };
+        const nz = (g) => ({ nodes: Object.fromEntries(g.nodes.map(n => [`${n.type}#${n.id}`, n])), edges: Object.fromEntries(g.edges.map(e => [`edge#${e.id}`, e])) });
+        walk(nz(serBefore), nz(serAfter), 'graph');
+        H.info(`save/load of the macro scene: ${dif.length ? dif.length + ' difference(s): ' + dif.join(' | ') : 'the scene is identical field by field'}; graph events during the load: ${JSON.stringify(evs)}${firstAdd ? '; first node added by: ' + firstAdd : ''}`);
+      }
+      const macroBack = [...graph.nodes.values()].some(n => n._macro);
+      check(!!P && !!saved && !!loaded && macroBack, 'The macro survives saving the scene and loading it back through the app\'s own Save and Load', !P ? 'window._persistence is missing' : `saved: ${!!saved}; loaded: ${!!loaded}; a macro is present after loading: ${macroBack}`);
+      try { if (P && typeof P.deleteScene === 'function') await P.deleteScene(sceneName); } catch (e) { /* ignore */ }
+      const e3 = await X.exportScene(graph, EXPORT);
+      check(H.okExport(e3) && !!e2.report && e3.report.provenance.construction.fingerprint === e2.report.provenance.construction.fingerprint && e3.report.mesh.triangles === e2.report.mesh.triangles, 'After loading, the same scene exports identically (same fingerprint, same triangles)', e3.report ? `${e3.report.mesh.triangles} vs ${e2.report ? e2.report.mesh.triangles : '-'} triangles` : H.failText(e3));
+    });
+    // real scale: your lamp
+    if (H.ctx.lampFile) await H.sub('lamp', async () => {
+      graph.clear(); ev.invalidate(); sm._ensureOutputNode();
+      const imp = await API.importSTLAsNode(await H.ctx.lampFile.arrayBuffer(), { name: H.ctx.lampFile.name, upAxis: 'Z' }); ev.invalidate(); NC._ensureOutputWired(); await sleep(800);
+      const host = graph.nodes.get(imp.node.id); H.showOnly(host);
+      await H.viewInAllModes('your lamp');
+      const found = H.findHit(host.id);
+      check(!!found.hit, 'Pick Anchor on Surface finds a point on your lamp (rays are tried outward from the centre of the screen)', found.hit ? `(${found.hit.x.toFixed(3)}, ${found.hit.y.toFixed(3)}, ${found.hit.z.toFixed(3)}) after ${found.tries} ray(s)` : `no hit after ${found.tries} rays`); if (!found.hit) return;
+      const guest = graph.addNode('sphere', { radius: 0.12 }, { x: 0, y: 0 }); H.addEmbed(host, guest, found.hit, 'emboss', { regionSize: 0.35, depth: 0.15 });
+      await H.viewInAllModes('your lamp with an emboss');
+      if (H.ctx.heavy) {
+        const t0 = performance.now(), seen = new Set(), r = await X.exportScene(graph, { time: 0, onProgress: (p) => seen.add(p.stage) }), secs = Math.round((performance.now() - t0) / 1000);
+        if (r.report) H.info(`your lamp with an emboss: ${secs} s; ${H.failText(r)}; thinnest feature ${r.report.settings.thinnestFeature} (${r.report.settings.thinnestBasis}); timings ${JSON.stringify(Object.fromEntries(Object.entries(r.report.timings).map(([k, v]) => [k, Math.round(v)])))}`);
+        check(H.okExport(r) && r.report.label === 'proven', 'Your lamp with an emboss on its wall exports with the default settings: every check passed, proven', `${secs} s; ${H.failText(r)}`);
+      }
+    });
+  } });
+
+  // ═════════════ the decoration proof ═════════════
+  add('embedProof', 'Embed proof: every combination, every value inside its interval', { run: async (H) => {
+    const { sm, NC, graph, ev, API, X, check, sleep } = H, R = H.R, EXPORT = H.EXPORT;
+    const soundness = (a, c0, balls = 1500, per = 10) => {
+      let viol = 0, worst = null, checked = 0, finiteBalls = 0; const ratios = [];
+      for (let b = 0; b < balls; b++) {
+        const r = [0.5, 0.25, 0.12, 0.06, 0.03][Math.floor(H.rnd() * 5)], c = { x: c0.x + (H.rnd() * 2 - 1) * 1.8, y: c0.y + (H.rnd() * 2 - 1) * 1.8, z: c0.z + (H.rnd() * 2 - 1) * 1.8 }, bd = a.bound({ c, r });
+        if (Number.isFinite(bd.lo) && Number.isFinite(bd.hi)) { finiteBalls++; if (r === 0.06 || r === 0.12) ratios.push((bd.hi - bd.lo) / (2 * r)); }
+        for (let k = 0; k < per; k++) {
+          let dx, dy, dz; do { dx = H.rnd() * 2 - 1; dy = H.rnd() * 2 - 1; dz = H.rnd() * 2 - 1; } while (dx * dx + dy * dy + dz * dz > 1);
+          const v = a.field({ x: c.x + dx * r, y: c.y + dy * r, z: c.z + dz * r }); checked++;
+          if (Number.isFinite(v) && (v < bd.lo - 1e-9 || v > bd.hi + 1e-9)) { viol++; const by = Math.max(bd.lo - v, v - bd.hi); if (!worst || by > worst.by) worst = { by, r, v, lo: bd.lo, hi: bd.hi }; }
+        }
+      }
+      ratios.sort((x, y) => x - y); const pct = (p) => (ratios.length ? ratios[Math.min(ratios.length - 1, Math.floor(p * ratios.length))] : NaN);
+      return { viol, checked, worst, finiteBalls, balls, p50: pct(0.5), p90: pct(0.9), max: ratios.length ? ratios[ratios.length - 1] : NaN };
+    };
+    const runScene = async (name, build) => H.sub(name, async () => {
+      const { anchor } = await build(); ev.invalidate();
+      const st = X.embedProofStats; st.balls = st.natural = st.coarse = st.inactive = st.pruned = 0;
+      const a = X.analyzeField(graph, ev, { time: 0, region: R });
+      if (!a.ok) { check(false, `${name}: the analysis`, a.error); return; }
+      check(a.label === 'proven', `${name}: the decoration is labelled proven`, `label ${a.label}`);
+      const s = soundness(a, anchor);
+      H.info(`${name}: intervals grow like a speed limit of: median ${s.p50.toFixed(2)}, 90% ${s.p90.toFixed(2)}, worst ${s.max.toFixed(2)} (a plain shape: 2.00); frames: ${st.natural} tight, ${st.coarse} coarse, ${st.inactive} without a frame, ${st.pruned || 0} skipped`);
+      check(s.viol === 0 && s.checked > 10000, `${name}: every real value lies inside the proven interval of its ball`, `${s.viol} of ${s.checked} points outside${s.worst ? '; worst by ' + s.worst.by.toExponential(2) + ' at radius ' + s.worst.r + ': value ' + s.worst.v.toFixed(4) + ' not in [' + s.worst.lo.toFixed(4) + ', ' + s.worst.hi.toFixed(4) + ']' : ''}`);
+      const t0 = performance.now(), r = await X.exportScene(graph, EXPORT);
+      check(H.okExport(r) && r.report.label === 'proven', `${name}: exports with every check passed, labelled proven`, `${H.failText(r)}; ${Math.round(performance.now() - t0)} ms`);
+      if (!(H.okExport(r) && r.report.label === 'proven')) {
+        try {
+          const capped = X.cappedAnalysis(a, { inset: 0.025 }), search = await X.searchSurface(capped, { thinnest: 0.1 });
+          const built = await X.buildMesh(capped, search, { keepUnwelded: true }), chk = X.checkMesh(capped, built.mesh, { h: search.h });
+          H.info(`${name}: parts ${chk.componentCount} with volumes ${JSON.stringify(chk.components.map(x => Number(x.volume.toFixed(5))))}; wrong-way examples ${JSON.stringify(chk.orientation.examples)}; ${chk.orientation.smallReversed} tiny reversed; ${chk.slivers} slivers`);
+        } catch (e) { H.info(`${name}: the diagnosis itself failed: ${e.message}`); }
+      }
+    });
+    await runScene('control: sphere host, sphere guest, emboss', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.4 }, { x: 0, y: 0 }), g = graph.addNode('sphere', { radius: 0.3 }, { x: 0, y: 0 }); H.addEmbed(host, g, { x: 0, y: 1.4, z: 0 }, 'emboss', { depth: 0.3, regionSize: 0.7 }); return { anchor: { x: 0, y: 1.4, z: 0 } }; });
+    await runScene('imported host, sphere guest, emboss', async () => { H.reset(); const host = await H.importTetra(1); H.showOnly(host); const a = H.surfaceAnchor(ev.getRootSDF()), g = graph.addNode('sphere', { radius: 0.4 }, { x: 0, y: 0 }); H.addEmbed(host, g, a, 'emboss'); return { anchor: a }; });
+    await runScene('imported host, sphere guest, engrave', async () => { H.reset(); const host = await H.importTetra(1); H.showOnly(host); const a = H.surfaceAnchor(ev.getRootSDF()), g = graph.addNode('sphere', { radius: 0.4 }, { x: 0, y: 0 }); H.addEmbed(host, g, a, 'engrave'); return { anchor: a }; });
+    await runScene('sphere host, imported guest, emboss', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.4 }, { x: 0, y: 0 }), g = await H.importTetra(0.12); H.addEmbed(host, g, { x: 0, y: 1.4, z: 0 }, 'emboss', { depth: 0.7, regionSize: 0.7 }); return { anchor: { x: 0, y: 1.4, z: 0 } }; });
+    await runScene('imported host and imported guest, emboss', async () => { H.reset(); const host = await H.importTetra(1); H.showOnly(host); const a = H.surfaceAnchor(ev.getRootSDF()), g = await H.importTetra(0.12); H.addEmbed(host, g, a, 'emboss'); return { anchor: a }; });
+    await runScene('control: sphere host, painted stroke, no guest, emboss', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.4 }, { x: 0, y: 0 }); H.showOnly(host); H.paintStroke(host, { x: 0, y: 1.4, z: 0 }, { x: 0, y: 1, z: 0 }, ev.getRootSDF()); H.addEmbed(host, null, { x: 0, y: 1.4, z: 0 }, 'emboss', { width: 0.08, depth: 0.12, edgeSoftness: 0.15 }); return { anchor: { x: 0, y: 1.4, z: 0 } }; });
+    await runScene('control: moved and scaled sphere host, painted stroke, engrave', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.2 }, { x: 0, y: 0 }, null, { posX: 0.3, posY: -0.2, posZ: 0.1, scale: 1.15 }); H.showOnly(host); const f = ev.getRootSDF(), a = H.surfaceAnchor(f, true); H.paintStroke(host, a.p, a.n, f); H.addEmbed(host, null, a.p, 'engrave', { width: 0.08, depth: 0.12, edgeSoftness: 0.15 }); return { anchor: a.p }; });
+    await runScene('imported host, painted stroke, no guest, emboss', async () => { H.reset(); const host = await H.importTetra(1); H.showOnly(host); const f = ev.getRootSDF(), a = H.surfaceAnchor(f, true); H.paintStroke(host, a.p, a.n, f); H.addEmbed(host, null, a.p, 'emboss', { width: 0.08, depth: 0.12, edgeSoftness: 0.15 }); return { anchor: a.p }; });
+    await runScene('imported host, painted stroke, no guest, engrave', async () => { H.reset(); const host = await H.importTetra(1); H.showOnly(host); const f = ev.getRootSDF(), a = H.surfaceAnchor(f, true); H.paintStroke(host, a.p, a.n, f); H.addEmbed(host, null, a.p, 'engrave', { width: 0.08, depth: 0.12, edgeSoftness: 0.15 }); return { anchor: a.p }; });
+    await runScene('imported host, painted with the app\'s own paint tools, emboss', async () => {
+      H.reset(); const host = await H.importTetra(1); H.showOnly(host); const f = ev.getRootSDF(); await sleep(300);
+      const rect = sm._mountEl.getBoundingClientRect(), cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2, hit = sm.pickSurfacePointOnNode(host.id, cx, cy);
+      check(!!hit && Math.abs(f({ x: hit.x, y: hit.y, z: hit.z })) < 0.01, 'Pick Anchor on Surface finds a point on the imported model', hit ? `distance from the surface ${Math.abs(f({ x: hit.x, y: hit.y, z: hit.z })).toExponential(2)}` : 'no hit at the centre of the screen');
+      const buf = []; for (let k = -3; k <= 3; k++) { const smp = sm.paintSampleAtScreenPosition(host.id, cx + k * 8, cy); if (smp) buf.push(smp); }
+      const baked = buf.length > 0 && sm.bakeGeodesicMaskForNode(host.id, buf, [], [], []), mk = graph.nodes.get(host.id).mask;
+      check(baked === true && mk && Array.isArray(mk.samples) && mk.samples.length > 0, 'Painting on the imported model with the app\'s own paint tools bakes a painted region', `${buf.length} samples picked; baked: ${baked}; ${mk && mk.samples ? mk.samples.length : 0} samples in the mask`);
+      const anchor = hit || H.surfaceAnchor(f); H.addEmbed(host, null, anchor, 'emboss', { width: 0.08, depth: 0.12, edgeSoftness: 0.15 }); return { anchor };
+    });
+  } });
+
+  // ═════════════ the decoration lands exactly on the picked point ═════════════
+  add('exactness', 'Embed placement: exactly on the picked point', { lamp: true, run: async (H) => {
+    const { sm, graph, ev, API, X, check, sleep } = H, TOL = 0.002;
+    const solve3 = (A, b) => { const M = [A[0].concat(b[0]), A[1].concat(b[1]), A[2].concat(b[2])]; for (let c = 0; c < 3; c++) { let p = c; for (let r = c + 1; r < 3; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r; [M[c], M[p]] = [M[p], M[c]]; const d = M[c][c]; if (Math.abs(d) < 1e-14) return null; for (let r = 0; r < 3; r++) if (r !== c) { const f = M[r][c] / d; for (let k = c; k < 4; k++) M[r][k] -= f * M[c][k]; } } return [M[0][3] / M[0][0], M[1][3] / M[1][1], M[2][3] / M[2][2]]; };
+    // where does the decoration put its own origin? solve  mapper(p) = 0  near the picked point
+    const measure = (embed, anchor) => {
+      const kid = ev._evaluateNode(embed).result._hsegTree.children[0], m = kid.node.mapper, at = (p) => { const q = m({ x: p[0], y: p[1], z: p[2] }); return [q.x, q.y, q.z]; };
+      const mErr = Math.hypot(...at([anchor.x, anchor.y, anchor.z])); let p = [anchor.x, anchor.y, anchor.z];
+      for (let it = 0; it < 8; it++) {
+        const r = at(p); if (Math.hypot(...r) < 1e-12) break;
+        const h = 1e-5, J = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        for (let k = 0; k < 3; k++) { const pp = p.slice(), pm = p.slice(); pp[k] += h; pm[k] -= h; const a = at(pp), b = at(pm); for (let j = 0; j < 3; j++) J[j][k] = (a[j] - b[j]) / (2 * h); }
+        const d = solve3(J, r.map(v => -v)); if (!d) break; p = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+      }
+      const act = kid.region.test({ x: anchor.x, y: anchor.y, z: anchor.z });
+      return { mErr, placementErr: Math.hypot(p[0] - anchor.x, p[1] - anchor.y, p[2] - anchor.z), active: act.active, weight: act.weight, frames: kid.node.semantic.mapper.parameters.frames.length };
+    };
+    const runScene = async (name, build) => H.sub(name, async () => {
+      const { anchor, embed } = await build(), r = measure(embed, anchor);
+      H.info(`${name}: the decoration's own origin lands ${r.placementErr.toExponential(2)} from the picked point (local coordinates there: ${r.mErr.toExponential(2)}); ${r.frames} frames; the region is ${r.active ? 'active' : 'NOT active'} there with weight ${Number(r.weight).toFixed(3)}`);
+      check(r.active && r.weight > 0.99 && r.mErr < TOL && r.placementErr < TOL, `${name}: the decoration is centred exactly on the picked point (within ${TOL})`, `${r.placementErr.toExponential(2)} off`);
+    });
+    await runScene('a sphere host, the pole', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.4 }, { x: 0, y: 0 }), g = graph.addNode('sphere', { radius: 0.3 }, { x: 0, y: 0 }), a = { x: 0, y: 1.4, z: 0 }; return { anchor: a, embed: H.addEmbed(host, g, a, 'emboss') }; });
+    await runScene('a sphere host, an off-axis point', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.4 }, { x: 0, y: 0 }), g = graph.addNode('sphere', { radius: 0.3 }, { x: 0, y: 0 }), d = [0.5, 0.55, 0.67], l = Math.hypot(...d), a = { x: 1.4 * d[0] / l, y: 1.4 * d[1] / l, z: 1.4 * d[2] / l }; return { anchor: a, embed: H.addEmbed(host, g, a, 'emboss') }; });
+    await runScene('a moved and scaled sphere host', async () => { H.reset(); const host = graph.addNode('sphere', { radius: 1.2 }, { x: 0, y: 0 }, null, { posX: 0.3, posY: -0.2, posZ: 0.1, scale: 1.15 }), g = graph.addNode('sphere', { radius: 0.3 }, { x: 0, y: 0 }); H.showOnly(host); const a = H.surfaceAnchor(ev.getRootSDF()); return { anchor: a, embed: H.addEmbed(host, g, a, 'emboss') }; });
+    await runScene('an imported host (a sharp-edged tetrahedron)', async () => { H.reset(); const host = await H.importTetra(1), g = graph.addNode('sphere', { radius: 0.4 }, { x: 0, y: 0 }); H.showOnly(host); const a = H.surfaceAnchor(ev.getRootSDF()); return { anchor: a, embed: H.addEmbed(host, g, a, 'emboss') }; });
+    if (H.ctx.lampFile) await runScene('your lamp, at a point found by the pick tool', async () => {
+      H.reset(); const imp = await API.importSTLAsNode(await H.ctx.lampFile.arrayBuffer(), { name: H.ctx.lampFile.name, upAxis: 'Z' }); ev.invalidate(); await sleep(600);
+      const host = graph.nodes.get(imp.node.id), g = graph.addNode('sphere', { radius: 0.1 }, { x: 0, y: 0 }); H.showOnly(host);
+      const found = H.findHit(host.id); if (!found.hit) throw new Error('no point could be picked on the lamp');
+      return { anchor: found.hit, embed: H.addEmbed(host, g, found.hit, 'emboss') };
+    });
+  } });
+
+  // ═════════════ the Ray March view against the exact mesh ═════════════
+  add('look', 'Ray March view: continuous, not speckled', { lamp: true, run: async (H) => {
+    const { sm, NC, graph, ev, API, check, sleep } = H, dwell = Math.max(H.ctx.dwell, 3000);
+    const models = [['a solid test model (a tetrahedron)', H.tetra, 'look-tetra.stl']];
+    if (H.ctx.lampFile) models.push(['your lamp', await H.ctx.lampFile.arrayBuffer(), H.ctx.lampFile.name]);
+    for (const [name, buf, fname] of models) {
+      H.reset(); const imp = await API.importSTLAsNode(buf, { name: fname, upAxis: 'Z' }); ev.invalidate(); NC._ensureOutputWired(); await sleep(600);
+      const host = graph.nodes.get(imp.node.id), id = host.params.assetId;
+      check(await H.goMode('rayMarch'), `${name}: the mode button reaches the Ray March view`);
+      NC._renderInPlace();                                              // asking for the Ray March shader is what starts baking the distance volume
+      const t0 = performance.now(); let vol = null; while (!(vol = API.getVolume(id)) && performance.now() - t0 < 90000) { NC._renderInPlace(); await sleep(300); }
+      check(!!vol, `${name}: the preview volume (the grid of distances behind the Ray March view) is ready`, vol ? `${vol.nx} x ${vol.ny} x ${vol.nz} lattice points, cell ${vol.cell}` : 'not ready after 90 s');
+      await sleep(dwell); NC._renderInPlace(); await sleep(400);
+      const gpu = await H.pixelStats(sm.rayMarchRenderer._canvas), cpu = H.cpuCoverage(ev.getRootSDF()), ratio = cpu > 0 ? gpu.frac / cpu : NaN;
+      H.info(`${name}: the Ray March picture covers ${(gpu.frac * 100).toFixed(2)}% of the screen; the exact mesh covers ${(cpu * 100).toFixed(2)}%; ratio ${ratio.toFixed(2)}; ${(gpu.isolated * 100).toFixed(1)}% of the drawn pixels are isolated dots`);
+      check(ratio >= 0.7 && ratio <= 5, `${name}: the Ray March view shows about as much of the model as the exact mesh does (0.7 to 5 times)`, `ratio ${ratio.toFixed(2)}`);
+      check(gpu.isolated < 0.25, `${name}: the Ray March shading is continuous, not speckled (under 25% isolated dots)`, `${(gpu.isolated * 100).toFixed(1)}% isolated`);
+      if (!(H.ctx.keepScene && name === 'your lamp')) await H.goMode('marchingSquares');
+    }
+  } });
+})();

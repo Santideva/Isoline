@@ -16,7 +16,7 @@
 import { weightedRUnion, weightedRIntersection, weightedRDifference } from '../utils/SDFBlending.js';
 import { createPolynomialMapping, createSinusoidalMapping } from '../utils/DistanceMapping.js';
 import { applyInverseTransform3D, isIdentityTransform } from '../utils/transform3D.js';
-import { maskHasContent, evaluateMaskDistance, computeMaskDomeRadius } from '../utils/surfaceMask.js';
+import { maskHasContent, evaluateMaskDistance, computeMaskDomeRadius, maskToParentSpace } from '../utils/surfaceMask.js';
 import { getImportedAsset } from '../import/ImportGeometry.js';
 import { NodeGraph } from '../graph/NodeGraph.js';
 import { NodeEvaluator } from '../graph/NodeEvaluator.js';
@@ -612,7 +612,7 @@ export function analyzeField(graph, evaluator, options = {}) {
   const notes = [...ctx.notes];
   nodes.forEach(n => n.notes.forEach(s => notes.push({ node: n.id, note: s })));
   const estimatedRegions = [];
-  ctx.cache.forEach((o) => { if (o.localization) o.localization.forEach(b => estimatedRegions.push({ node: o.id, box: b })); });
+  ctx.cache.forEach((o) => { if (o.localization && o.label !== LABEL.PROVEN) o.localization.forEach(b => estimatedRegions.push({ node: o.id, box: b })); });
 
   // Which blocks feeding the Output change with time? The export is a snapshot at `time`, and the report says so.
   const timeDependent = [], seen = new Set(), stack = [out.id];
@@ -1378,7 +1378,8 @@ export function checkMesh(analysis, mesh, options = {}) {
 
   // Independent checks against the scene's own value and slope (slivers skipped)
   const stride = Math.max(1, Math.floor(T / sampleN)), delta = 0.2 * h;
-  let sampled = 0, wrong = 0, smallReversed = 0;
+  let sampled = 0, wrong = 0, smallReversed = 0, skippedTiny = 0, unconfirmed = 0;
+  const tinyVol = 8 * h * h * h;   // pieces smaller than eight cells have no reliable "outward" direction; the report warns about them separately
   const devs = [], angles = [], wrongExamples = [];
   let worst = null;
   for (let t = 0; t < T; t += stride) {
@@ -1388,6 +1389,7 @@ export function checkMesh(analysis, mesh, options = {}) {
     let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
     const len = Math.sqrt(nx * nx + ny * ny + nz * nz), area = 0.5 * len;
     if (!(area >= sliverTol)) continue;
+    if (Math.abs(comps.get(find(indices[3 * t])).volume) < tinyVol) { skippedTiny++; continue; }
     nx /= len; ny /= len; nz /= len;
     const mx = (positions[a] + positions[b] + positions[c]) / 3, my = (positions[a + 1] + positions[b + 1] + positions[c + 1]) / 3, mz = (positions[a + 2] + positions[b + 2] + positions[c + 2]) / 3;
     const fc = field({ x: mx, y: my, z: mz });
@@ -1401,7 +1403,20 @@ export function checkMesh(analysis, mesh, options = {}) {
     const dot = (nx * gx + ny * gy + nz * gz) / gl;
     // Near a sharp edge the scene's slope direction is not defined, and a very small triangle there can sit at any angle to it.
     // So only a clearly reversed triangle of real size counts as "wrong way"; smaller reversed ones are counted separately.
-    if (dot < -0.5 && area >= 0.05 * h * h) { wrong++; if (wrongExamples.length < 3) wrongExamples.push({ at: [mx, my, mz], areaOverH2: area / (h * h), cosToSlope: dot, value: fc }); }
+    // A triangle counts as "clearly wrong way" only if the scene's slope disagrees at EVERY scale tried. Near a crease the slope direction depends on
+    // the step used to measure it, and a closed, consistently wound mesh cannot hold a lone flipped triangle, so a disagreement at one scale is the measurement.
+    let reversed = dot < -0.5 && area >= 0.05 * h * h;
+    if (reversed) {
+      for (const dd of [0.05 * h, 0.6 * h]) {
+        const ax2 = (field({ x: mx + dd, y: my, z: mz }) - field({ x: mx - dd, y: my, z: mz })) / (2 * dd);
+        const ay2 = (field({ x: mx, y: my + dd, z: mz }) - field({ x: mx, y: my - dd, z: mz })) / (2 * dd);
+        const az2 = (field({ x: mx, y: my, z: mz + dd }) - field({ x: mx, y: my, z: mz - dd })) / (2 * dd);
+        const al2 = Math.sqrt(ax2 * ax2 + ay2 * ay2 + az2 * az2);
+        if (!(al2 > 1e-9) || (nx * ax2 + ny * ay2 + nz * az2) / al2 >= -0.5) { reversed = false; break; }
+      }
+      if (!reversed) unconfirmed++;
+    }
+    if (reversed) { wrong++; if (wrongExamples.length < 3) wrongExamples.push({ at: [mx, my, mz], areaOverH2: area / (h * h), cosToSlope: dot, value: fc }); }
     else if (dot < 0) smallReversed++;
     const dev = Math.abs(fc) / gl;                                   // the first-order distance of the triangle middle from the true surface
     devs.push(dev);
@@ -1416,7 +1431,7 @@ export function checkMesh(analysis, mesh, options = {}) {
     closed, manifold: closed && vertexManifold.checked && vertexManifold.bad === 0,
     edges: { boundary, nonManifold, inconsistent, boundaryZeroLength, boundaryExamples }, vertexManifold,
     components, componentCount: components.length, volume: components.reduce((s, c) => s + c.volume, 0), degenerate, slivers,
-    orientation: { sampled, wrong, smallReversed, examples: wrongExamples },
+    orientation: { sampled, wrong, smallReversed, skippedTinyPart: skippedTiny, unconfirmedWrong: unconfirmed, examples: wrongExamples },
     hugging: devs.length ? { sampled: devs.length, max: devs[devs.length - 1], p99: q(devs, 0.99), median: q(devs, 0.5), worst } : null,
     normals: angles.length ? { sampled: angles.length, maxDeg: angles[angles.length - 1], p99Deg: q(angles, 0.99), medianDeg: q(angles, 0.5) } : null,
   };
@@ -1916,7 +1931,7 @@ export function applyExportFrame(mesh, frame) {
 //      distance from the ball to a frame that has weight there and S the largest curvature among those frames.
 // Nothing here is estimated: a loose enclosure only makes the search look at more blocks, never miss one.
 
-export const embedProofStats = { balls: 0, natural: 0, coarse: 0, inactive: 0 };
+export const embedProofStats = { balls: 0, natural: 0, coarse: 0, inactive: 0, pruned: 0 };
 
 const BIG_VALUE = 1e6;
 const iaMk = (lo, hi) => ({ lo, hi });
@@ -2004,7 +2019,8 @@ function frameMapEnclosure(P, h, c, r) {
   const box = [lx, ly, iaSub(lz, sag)].map(b => (iaFinite(b) ? iaInter(b, iaMk(-rho, rho)) : null));
   if (box.some(b => !b)) return coarse;
   const cen = box.map(b => (b.lo + b.hi) / 2), rad = 0.5 * Math.hypot(box[0].hi - box[0].lo, box[1].hi - box[1].lo, box[2].hi - box[2].lo);
-  return rad < rho ? { ball: { c: { x: cen[0], y: cen[1], z: cen[2] }, r: rad }, coarse: false } : coarse;
+  const tan2lo = iaAdd(iaSq(box[0]), iaSq(box[1])).lo;                // the smallest squared sideways distance from the anchor over the ball
+  return rad < rho ? { ball: { c: { x: cen[0], y: cen[1], z: cen[2] }, r: rad }, coarse: false, tan2lo } : coarse;
 }
 
 /** Painted stroke, no guest. Returns an oracle, or null when this block is not a painted-stroke decoration. */
@@ -2014,7 +2030,8 @@ function strokeReliefProof(ctx, node, H, hostNode, make) {
   if (!(maskHasContent(mask) && mask.mode !== 'curvatureFlood')) return null;
   const w = Math.max(p.width ?? 0.06, 1e-4), d = Math.max(p.depth ?? 0.08, 1e-4), seam = p.seamSmoothness ?? 0;
   const op = p.operation === 'engrave' ? 'difference' : 'union';
-  const reach = w + d, ungated = { ...mask, normalThreshold: -1 }, domeR = computeMaskDomeRadius(mask.samples, mask.falloffRadius);
+  const pmask = maskToParentSpace(mask, hostNode.transform);   // the proof's ball centres are in parent space
+  const reach = w + d, ungated = { ...pmask, normalThreshold: -1 }, domeR = computeMaskDomeRadius(pmask.samples, pmask.falloffRadius);
   const bound = (ball) => {
     const hb = H.bound(ball);
     if (!finiteIv(hb)) return FULL(hb.label);
@@ -2044,7 +2061,12 @@ function embedProof(ctx, node, H, hostNode, guestEdges, make) {
     const mp = sem && sem.mapper && sem.mapper.kind === 'embedding' ? sem.mapper.parameters : null;
     const cm = sem && sem.geometry && sem.geometry.kind === 'embedCombine' ? sem.geometry.parameters : null;
     if (!mp || !cm || !Array.isArray(mp.frames) || mp.frames.length === 0 || !(mp.bandwidth > 0) || !mp.domain || !Object.values(mp.domain).every(Number.isFinite)) return null;
-    kids.push({ P: prepareFrames(mp.frames), h: mp.bandwidth, domain: mp.domain, op: cm.operation === 'engrave' ? 'difference' : 'union', seam: cm.seamSmoothness ?? 0, G: buildOracle(ctx, guestEdges[i].fromNode) });
+    const rp = tree.children[i].region && tree.children[i].region.parameters ? tree.children[i].region.parameters : {};
+    kids.push({
+      P: prepareFrames(mp.frames), h: mp.bandwidth, domain: mp.domain, op: cm.operation === 'engrave' ? 'difference' : 'union', seam: cm.seamSmoothness ?? 0, G: buildOracle(ctx, guestEdges[i].fromNode),
+      depth: Number.isFinite(rp.depth) ? rp.depth : Infinity,                                   // the region rejects every point farther than this from the host surface
+      rs: rp.regionSize !== undefined && rp.regionSize > 0 ? rp.regionSize : null,              // an anchor-based region also rejects points farther than this sideways
+    });
   }
   const bound = (ball) => {
     const hb = H.bound(ball);
@@ -2053,9 +2075,11 @@ function embedProof(ctx, node, H, hostNode, guestEdges, make) {
     if (!finiteIv(hb)) return FULL(hb.label);
     let lo = hb.lo, hi = hb.hi, label = hb.label;
     for (const k of act) {
+      if (hb.lo >= k.depth || hb.hi <= -k.depth) { embedProofStats.pruned++; continue; }      // too far from the host surface: this decoration's region test rejects every point here
       embedProofStats.balls++;
       const me = frameMapEnclosure(k.P, k.h, ball.c, ball.r);
       if (me.inactive) { embedProofStats.inactive++; continue; }
+      if (!me.coarse && k.rs !== null && me.tan2lo >= k.rs * k.rs) { embedProofStats.pruned++; continue; }   // too far from the anchor sideways: the weight is zero
       if (me.coarse) embedProofStats.coarse++; else embedProofStats.natural++;
       const gb = k.G.bound(me.ball);
       if (gb.lo === Infinity && gb.hi === Infinity) continue;           // an empty guest changes nothing

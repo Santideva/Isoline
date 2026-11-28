@@ -201,7 +201,7 @@ export function buildAdaptiveFrameField(sdfFn, primaryAnchor, regionSize, option
     }
   }
 
-  return frames; // guaranteed 1 ≤ length ≤ maxFrames
+  return alignFramesToAnchor(frames, c0, defaultFrameBandwidth(regionSize, frames.length)); // guaranteed 1 ≤ length ≤ maxFrames
 }
 
 /**
@@ -359,4 +359,32 @@ export function evaluateBlendedFrame(frames, p, h) {
   const sag = 0.5 * (Sxx*lx*lx + 2*Sxy*lx*ly + Syy*ly*ly);
 
   return { localX: lx, localY: ly, localZ: lz - sag, valid: true };
+}
+
+/**
+ * Make the decoration land EXACTLY on the point that was picked. evaluateBlendedFrame blends the frame centres with Wendland weights, so at the
+ * anchor itself the blended origin is a weighted average of the centres, a little off the anchor (a few percent of the region size, more on a curved or
+ * sharp-edged host). Every centre is moved by one common vector, found by a damped fixed-point iteration, so that the blended origin at the
+ * anchor IS the anchor: the local coordinates there are (0, 0, 0) and the guest's origin sits on the picked point. The CPU evaluator, the GLSL
+ * evaluator and the export proof all read these frames, so all three get the correction. It never makes the error larger (the best vector seen is kept).
+ */
+export function alignFramesToAnchor(frames, anchor, h) {
+  if (!Array.isArray(frames) || frames.length < 2 || !(h > 0)) return frames;
+  const sh = { x: 0, y: 0, z: 0 };
+  let best = null, bestErr = Infinity;
+  for (let it = 0; it < 80; it++) {
+    let sw = 0, sx = 0, sy = 0, sz = 0;
+    for (const f of frames) {
+      const cx = f.c0.x + sh.x, cy = f.c0.y + sh.y, cz = f.c0.z + sh.z;
+      const w = wendlandC2(Math.hypot(anchor.x - cx, anchor.y - cy, anchor.z - cz) / h);
+      sw += w; sx += w * cx; sy += w * cy; sz += w * cz;
+    }
+    if (sw < 1e-9) break;
+    const ex = sx / sw - anchor.x, ey = sy / sw - anchor.y, ez = sz / sw - anchor.z, err = Math.hypot(ex, ey, ez);
+    if (err < bestErr) { bestErr = err; best = { x: sh.x, y: sh.y, z: sh.z }; }
+    if (err < 1e-12) break;
+    sh.x -= 0.8 * ex; sh.y -= 0.8 * ey; sh.z -= 0.8 * ez;
+  }
+  if (!best || (best.x === 0 && best.y === 0 && best.z === 0)) return frames;
+  return frames.map(f => ({ ...f, c0: { x: f.c0.x + best.x, y: f.c0.y + best.y, z: f.c0.z + best.z } }));
 }

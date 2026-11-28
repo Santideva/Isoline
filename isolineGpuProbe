@@ -1,0 +1,110 @@
+window.isolineGpuProbe = async function isolineGpuProbe(opts = {}) {
+  if (!opts.replaceScene) throw new Error('This probe replaces the current scene. Save yours, then run it with { replaceScene: true }.');
+  const sm = window._sceneManager, ss = window._stateStore, graph = ss && ss.nodeGraph, API = window._isolineImport;
+  if (!sm || !graph || !API) throw new Error('window._sceneManager, _stateStore or _isolineImport is missing');
+  const ev = sm.evaluator, rm = sm.rayMarchRenderer, gl = rm._gl, frames = opts.frames ?? 30;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nowSec = () => (performance.now() - sm._startTime) / 1000;
+  const stat = (a) => { const s = [...a].sort((x, y) => x - y); return { median: s[Math.floor(s.length / 2)], p90: s[Math.floor(0.9 * (s.length - 1))], max: s[s.length - 1] }; };
+  const mean = (a) => ({ x: a.reduce((s, p) => s + p.x, 0) / a.length, y: a.reduce((s, p) => s + p.y, 0) / a.length, z: a.reduce((s, p) => s + p.z, 0) / a.length });
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+  const V = [[0, 0, 0], [3, 0, 0], [0.5, 2.0, 0.4], [1.0, 0.6, 2.5]], FACES = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+  const toBinary = (tris) => { const buf = new ArrayBuffer(84 + 50 * tris.length), dv = new DataView(buf); dv.setUint32(80, tris.length, true); let off = 84; tris.forEach((t) => { off += 12; t.forEach((x) => { dv.setFloat32(off, x, true); off += 4; }); off += 2; }); return buf; };
+  let modelBytes = toBinary(FACES.map((f) => [...V[f[0]], ...V[f[1]], ...V[f[2]]])), modelName = 'probe-tetra.stl';
+  if (opts.model) {
+    console.log('📂 Choose your STL (Cancel uses the small built-in test model).');
+    const f = await new Promise((resolve) => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.stl'; i.onchange = () => resolve(i.files[0] || null); i.oncancel = () => resolve(null); i.click(); });
+    if (f) { modelBytes = await f.arrayBuffer(); modelName = f.name; }
+  }
+
+  const reset = () => { graph.clear(); ev.invalidate(); return sm._ensureOutputNode(); };
+  const clearOut = () => { const o = sm._ensureOutputNode(); (graph.getAllIncomingEdges(o.id, 'sdf') || []).slice().forEach((e) => graph.removeEdge(e.id)); return o; };
+  const portOf = (n) => (['sphere', 'box', 'importedGeometry'].includes(n.type) ? 'sdf' : 'result');
+  const wireOnly = (n) => { const o = clearOut(); graph.addEdge(n.id, portOf(n), o.id, 'sdf'); ev.invalidate(); };
+  const importModel = async () => { const imp = await API.importSTLAsNode(modelBytes, { name: modelName, upAxis: 'Z', render: false, frame: false }); if (!imp || !imp.ok) throw new Error('the model was refused'); return graph.nodes.get(imp.node.id); };
+  const frameView = async () => { sm._boundingSphereCache = null; sm.frameAll(false); await sleep(200); };
+  const findHit = (hostId) => {
+    const rect = sm._mountEl.getBoundingClientRect(), cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2, offs = [];
+    for (let dy = -0.45 * rect.height; dy <= 0.45 * rect.height; dy += 12) for (let dx = -0.45 * rect.width; dx <= 0.45 * rect.width; dx += 12) offs.push([dx, dy]);
+    offs.sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
+    for (let i = 0; i < offs.length && i < 5000; i++) { const h = sm.pickSurfacePointOnNode(hostId, cx + offs[i][0], cy + offs[i][1]); if (h) return { hit: h, sx: cx + offs[i][0], sy: cy + offs[i][1] }; }
+    return null;
+  };
+  const paintOn = (host) => {
+    const found = findHit(host.id); if (!found) throw new Error('no surface point could be picked');
+    const sc = Math.abs(host.transform.scale ?? 1), rW = sm.estimateNodeRadius(host.id);
+    graph.updateNodeMask(host.id, 'falloffRadius', 0.04 * rW / sc);
+    const samples = [];
+    for (let k = -3; k <= 3; k++) { const s = sm.paintSampleAtScreenPosition(host.id, found.sx + k * 8, found.sy); if (s) samples.push(s); }
+    if (samples.length < 2 || !sm.bakeGeodesicMaskForNode(host.id, samples, [], [], [])) throw new Error('painting did not bake a region');
+    return { found, rW };
+  };
+  const addEmbed = (host, guest, hit, rW, extra) => {
+    const o = clearOut(), e = graph.addNode('embedNode', { operation: 'emboss', anchorX: hit.x, anchorY: hit.y, anchorZ: hit.z, regionId: 0, guestConfigs: [], edgeSoftness: 0.25, seamSmoothness: 0, ...extra }, { x: 0, y: 0 });
+    graph.addEdge(host.id, portOf(host), e.id, 'hostSdf'); if (guest) graph.addEdge(guest.id, 'sdf', e.id, 'guestSdf'); graph.addEdge(e.id, 'result', o.id, 'sdf'); ev.invalidate();
+  };
+
+  const SCENES = [
+    ['plain sphere', async () => { reset(); wireOnly(graph.addNode('sphere', { radius: 1.3 }, { x: 0, y: 0 })); }],
+    ['plain import', async () => { reset(); await importModel(); }],
+    ['import + emboss (guest sphere)', async () => {
+      reset(); const h = await importModel(); wireOnly(h); await frameView();
+      const f = findHit(h.id); if (!f) throw new Error('no point on the model'); const rW = sm.estimateNodeRadius(h.id), g = graph.addNode('sphere', { radius: 0.08 * rW }, { x: 0, y: 0 });
+      addEmbed(h, g, f.hit, rW, { depth: 0.12 * rW, regionSize: 0.3 * rW });
+    }],
+    ['import + painted stroke emboss', async () => {
+      reset(); const h = await importModel(); wireOnly(h); await frameView();
+      const p = paintOn(h); addEmbed(h, null, p.found.hit, p.rW, { width: 0.04 * p.rW, depth: 0.06 * p.rW, edgeSoftness: 0.15 });
+    }],
+    ['heavy formulas (twist + noise + difference)', async () => {
+      reset(); const a = graph.addNode('sphere', { radius: 1.2 }, { x: 0, y: 0 }), b = graph.addNode('box', { width: 1.4, height: 1.4, depth: 1.4, cornerRounding: 0.1 }, { x: 0, y: 0 }, null, { posX: 0.7 });
+      const d = graph.addNode('rDifference', { smoothness: 8, maskFrom: 'none' }, { x: 0, y: 0 }), t = graph.addNode('twistNode', { strength: 1 }, { x: 0, y: 0 }), n = graph.addNode('noiseDisplaceNode', { amplitude: 0.05, frequency: 4, animated: 'no', speed: 0.4, useMaskFromInput: 'no' }, { x: 0, y: 0 });
+      graph.addEdge(a.id, 'sdf', d.id, 'sdfA'); graph.addEdge(b.id, 'sdf', d.id, 'sdfB'); graph.addEdge(d.id, 'result', t.id, 'sdf'); graph.addEdge(t.id, 'result', n.id, 'sdf'); wireOnly(n);
+    }],
+  ];
+
+  const saved = graph.serialize(), wasAnimating = sm._animating, prevMode = sm.renderMode, px = new Uint8Array(4), rows = [];
+  if (wasAnimating) sm.stop();
+  if (sm.renderMode !== 'rayMarch') sm.setRenderMode('rayMarch');
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpu = { renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER), webgl2: typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext,
+    maxFragmentUniformVectors: gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS), maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE), maxTextureUnits: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS), model: modelName };
+  try {
+    for (const [name, build] of SCENES) {
+      try {
+        await build(); ev.invalidate(); await frameView();
+        let t0 = performance.now(), g = sm.glslEvaluator.generate(nowSec(), '3d');
+        const genMs = performance.now() - t0, w0 = performance.now();
+        while (g.source.includes('PLACEHOLDER') && performance.now() - w0 < 150000) { await sleep(500); g = sm.glslEvaluator.generate(nowSec(), '3d'); }
+        const volumeWaitMs = performance.now() - w0;
+        sm._applyRayMarchQualityForSource(g.source);
+        rm.setRenderScale(1.0); rm.syncCamera(sm.camera, sm.controls); rm.setDetailScale(sm._computeEmbedDetailScale());
+        const c0 = performance.now(), r = rm.compile(g.source);
+        if (!r.ok) throw new Error('compile error: ' + String(r.error).slice(0, 200));
+        rm.render(g.uniforms, nowSec(), g.vecUniforms, g.intUniforms); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        const compileMs = performance.now() - c0, times = [];
+        for (let i = 0; i < frames; i++) { const f0 = performance.now(); rm.render(g.uniforms, nowSec(), g.vecUniforms, g.intUniforms); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); times.push(performance.now() - f0); }
+        const fr = stat(times);
+        rows.push({ name, tier: `${rm._maxSteps} x ${rm._stepScale}`, shaderChars: g.source.length, generateMs: Math.round(genMs), volumeWaitMs: Math.round(volumeWaitMs), compileAndFirstFrameMs: Math.round(compileMs), frameMsMedian: +fr.median.toFixed(1), frameMsP90: +fr.p90.toFixed(1), frameMsMax: +fr.max.toFixed(1), canvas: `${rm._canvas.width}x${rm._canvas.height}` });
+      } catch (e) { rows.push({ name, error: e && e.message ? e.message : String(e) }); }
+    }
+  } finally {
+    try { graph.clear(); graph.deserialize(saved); ev.invalidate(); sm._refreshView(); } catch (e) { console.error('Could not restore the scene:', e.message); }
+    sm._lastRayMarchSource = null; sm._rayMarchDirty = true;
+    if (sm.renderMode !== prevMode) sm.setRenderMode(prevMode);
+    if (wasAnimating) sm.start();
+  }
+  const pad = (s, n) => String(s).padEnd(n);
+  const lines = [
+    '===== ISOLINE GPU PROBE: copy everything from here to the END line =====',
+    `GPU: ${JSON.stringify(gpu)}`,
+    `${pad('scene', 46)}${pad('tier', 12)}${pad('shader chars', 14)}${pad('compile ms', 12)}${pad('volume wait ms', 16)}frame ms (median / p90 / max)`,
+    ...rows.map((r) => (r.error ? `${pad(r.name, 46)}ERROR: ${r.error}` : `${pad(r.name, 46)}${pad(r.tier, 12)}${pad(r.shaderChars, 14)}${pad(r.compileAndFirstFrameMs, 12)}${pad(r.volumeWaitMs, 16)}${r.frameMsMedian} / ${r.frameMsP90} / ${r.frameMsMax}   (${r.canvas})`)),
+    `JSON: ${JSON.stringify({ gpu, rows })}`, '===== END =====',
+  ];
+  const text = lines.join('\n'); window.__gpuProbeLast = text;
+  let copied = false; try { await navigator.clipboard.writeText(text); copied = true; } catch (e) { /* browser may refuse */ }
+  console.log(text); console.log(copied ? '(also on your clipboard: paste it into the chat)' : '(copy the block above, or run copy(window.__gpuProbeLast))');
+  return 'finished';
+};

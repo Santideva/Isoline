@@ -31,7 +31,7 @@ import { buildMultiGuestEmbedGeometryNode, buildMultiGuestEmbedChildren } from '
 import { buildPeriodicFoldHostNode, buildPeriodicFoldRoot } from '../hseg/periodicFoldGeometry.js';
 import { applyInverseTransform3D, isIdentityTransform } from '../utils/transform3D.js';
 import { buildTilingFoldFn, foldMaskSamplesForTiling } from '../utils/tilingFold.js';
-import { evaluateMaskAt, evaluateMaskDistance, maskHasContent } from '../utils/surfaceMask.js';
+import { evaluateMaskAt, evaluateMaskDistance, maskHasContent, maskToParentSpace } from '../utils/surfaceMask.js';
 import { getImportedAssetEvaluator } from '../import/ImportGeometry.js';
 import { ComplexShape2D } from '../Geometry/ComplexShape2d.js';
 import { TrianglePrimitive, ArcPrimitive } from '../Primitives/primaryDerivativePrimitives.js';
@@ -726,7 +726,7 @@ export class NodeEvaluator {
             return { result: strokeFn };
           }
 
-          const strokeReliefFn = buildStrokeReliefGeometryNode(hostSDF, hostMask, strokeParams, sourceDescriptor);
+          const strokeReliefFn = buildStrokeReliefGeometryNode(hostSDF, maskToParentSpace(hostMask, hostNodeForTiling?.transform), strokeParams, sourceDescriptor);
           return { result: strokeReliefFn };
         }
 
@@ -776,12 +776,12 @@ export class NodeEvaluator {
             // local, folded space).
             const siblingMask = useTilingHSEG
               ? foldMaskSamplesForTiling(siblingMaskRaw, tilingFoldFnForHSEG)
-              : siblingMaskRaw;
+              : maskToParentSpace(siblingMaskRaw, hostNodeForTiling?.transform);
 
             return {
               guestSDF: guestFn, mode: 'mask',
               mask: siblingMask,
-              hostTransform: useTilingHSEG ? null : (hostNodeForTiling?.transform ?? null),
+              hostTransform: null,   // the mask is already in parent space, so its frames need no second conversion
               params: siblingParams,
               precomputed: null,
               sourceDescriptor: { hostNodeId: hostNodeForTiling?.id ?? null, regionId: cfg.regionId ?? 0 },
@@ -1380,7 +1380,7 @@ export class NodeEvaluator {
         // just a yes/no toggle.
         const inputEdge = this.graph.getIncomingEdge(node.id, 'sdf');
         const inputNode = inputEdge ? this.graph.nodes.get(inputEdge.fromNode) : null;
-        const gateMask = (useMaskFromInput === 'yes' && inputNode) ? inputNode.mask : null;
+        const gateMask = (useMaskFromInput === 'yes' && inputNode) ? maskToParentSpace(inputNode.mask, inputNode.transform) : null;
         const useMask = maskHasContent(gateMask);
 
         return {
@@ -1623,7 +1623,7 @@ export class NodeEvaluator {
     const edge = this.graph.getIncomingEdge(node.id, portName);
     if (!edge) return null;
     const srcNode = this.graph.nodes.get(edge.fromNode);
-    return srcNode ? srcNode.mask : null;
+    return srcNode ? maskToParentSpace(srcNode.mask, srcNode.transform) : null;
   }
 
   /**

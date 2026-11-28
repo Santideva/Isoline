@@ -121,16 +121,7 @@ export class SceneManager {
     // whose asset registry the evaluators cannot see, so anything that must appear in the graph goes through here.
     window._isolineImport = {
       // options: everything importSTLAsNode accepts, plus render (default true: redraw the view) and frame (default true: frame the camera)
-      importSTLAsNode: async (arrayBuffer, options = {}) => {
-        const { render = true, frame = true, ...rest } = options;
-        if (rest.connectToOutput !== false) this._ensureOutputNode();   // a fresh scene has no Output node yet
-        const out = await importSTLAsNode(stateStore.nodeGraph, arrayBuffer, rest);
-        if (out.ok) {
-          if (render) this._refreshView();
-          if (frame) { this._boundingSphereCache = null; this.frameAll(false); }
-        }
-        return out;
-      },
+      importSTLAsNode: (arrayBuffer, options = {}) => this.importSTL(arrayBuffer, options),
       listAssets: listImportedAssets,
       memory: assetMemoryReport,
       getAsset: getImportedAsset,
@@ -210,6 +201,8 @@ export class SceneManager {
    */
     addPrimitive(type, uiPos = null, extraParams = {}) {
     let entry = null;
+    // Handed to _registerPrimInGraph below (it cannot see this method's arguments).
+    this._pendingExtraParams = extraParams || {};
     // Use provided uiPos for card placement, or fall back to origin.
     // NodeCanvas._nextCardPosition() passes the correct left-column
     // position so cards do not appear in the center of the viewport.
@@ -1470,26 +1463,6 @@ export class SceneManager {
     return best;
   }
 
-  /** Gold marker shown at a candidate snap point during a drag, distinct
-   *  in color from the (purple) pivot gizmo so the two are never confused. */
-  showSnapHighlight(worldPos) {
-    if (!this._snapHighlight) {
-      const geo = new THREE.SphereGeometry(0.1, 12, 8);
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xffcc33, depthTest: false, transparent: true, opacity: 0.95,
-      });
-      this._snapHighlight = new THREE.Mesh(geo, mat);
-      this._snapHighlight.renderOrder = 1000;
-      this.scene.add(this._snapHighlight);
-    }
-    this._snapHighlight.position.copy(worldPos);
-    this._snapHighlight.visible = true;
-  }
-
-  hideSnapHighlight() {
-    if (this._snapHighlight) this._snapHighlight.visible = false;
-  }
-
   /**
    * Click-to-select picking: given a screen-space click position, find
    * which node's geometry is actually visible at that pixel.
@@ -2468,6 +2441,18 @@ export class SceneManager {
 
   // ── Import support ────────────────────────────────────────────────────────
 
+  /** Imports an STL file's bytes as an importedGeometry node, redraws and frames it. Used by the Import window and the console hook. */
+  async importSTL(arrayBuffer, options = {}) {
+    const { render = true, frame = true, ...rest } = options;
+    if (rest.connectToOutput !== false) this._ensureOutputNode();   // a fresh scene has no Output node yet
+    const out = await importSTLAsNode(stateStore.nodeGraph, arrayBuffer, rest);
+    if (out.ok) {
+      if (render) this._refreshView();
+      if (frame) { this._boundingSphereCache = null; this.frameAll(false); }
+    }
+    return out;
+  }
+
   /** World-space bounding sphere {x,y,z,r} of an imported mesh node: the mesh's own bounds through the node's transform. */
   _importedWorldSphere(node) {
     const asset = getImportedAsset(node.params && node.params.assetId);
@@ -2827,22 +2812,12 @@ export class SceneManager {
       const newMin = Math.min(currentMin, aMinX, aMinY);
       const newMax = Math.max(currentMax, aMaxX, aMaxY);
 
-      if (newMin < currentMin || newMax > currentMax) {
-        // Primitive positions fall outside current bounds — persist the expansion
-        // so the Output node card sliders reflect what is actually being used.
-        graph.updateNodeParam(outputNode.id, 'boundsMin', Math.floor(newMin - 0.5));
-        graph.updateNodeParam(outputNode.id, 'boundsMax', Math.ceil(newMax  + 0.5));
-        logger.info(
-          `renderSDF: bounds auto-expanded from [${currentMin}, ${currentMax}] ` +
-          `to [${graph.nodes.get(outputNode.id)?.params.boundsMin}, ` +
-          `${graph.nodes.get(outputNode.id)?.params.boundsMax}] ` +
-          `to include all primitives`
-        );
-      }
-
-      // Read back the final (possibly just-expanded) values
-      const finalMin = outputNode.params.boundsMin ?? -4;
-      const finalMax = outputNode.params.boundsMax ??  4;
+      // The flat view widens ITS OWN window to include every primitive. It does not write that into the Output node:
+      // the Output bounds are the export's default region, so they must not depend on whether the flat view was drawn.
+      const expanded = newMin < currentMin || newMax > currentMax;
+      const finalMin = expanded ? Math.floor(newMin - 0.5) : currentMin;
+      const finalMax = expanded ? Math.ceil(newMax + 0.5) : currentMax;
+      this._viewBounds = { min: finalMin, max: finalMax };
       bounds2D = [finalMin, finalMin, finalMax, finalMax];
     } else {
       // No output node — fall back to default scan area
@@ -2865,6 +2840,7 @@ export class SceneManager {
     // and give up — at that point the geometry is genuinely invisible
     // (e.g. rDifference of two identical shapes = empty set).
     try {
+      this._emptyHint = null;
       const [bMinX, bMinY, bMaxX, bMaxY] = bounds2D;
       const midX = (bMinX + bMaxX) / 2;
       const midY = (bMinY + bMaxY) / 2;
@@ -2901,14 +2877,8 @@ export class SceneManager {
             const [fMinX, fMinY, fMaxX, fMaxY] = foundBounds;
             bounds2D = foundBounds;
 
-            // Persist the found bounds to the Output node so the card
-            // sliders reflect the actual scan area being used
-            if (outputNode) {
-              const newMin = Math.min(fMinX, fMinY);
-              const newMax = Math.max(fMaxX, fMaxY);
-              graph.updateNodeParam(outputNode.id, 'boundsMin', Math.floor(newMin - 0.5));
-              graph.updateNodeParam(outputNode.id, 'boundsMax', Math.ceil(newMax  + 0.5));
-            }
+            // The found window belongs to the flat view only (see above); it is not written into the Output node.
+            this._viewBounds = { min: Math.floor(Math.min(fMinX, fMinY) - 0.5), max: Math.ceil(Math.max(fMaxX, fMaxY) + 0.5) };
 
             logger.info(
               `renderSDF: surface found at ` +
@@ -2920,22 +2890,9 @@ export class SceneManager {
             // Coarse search also found nothing — geometry is genuinely
             // invisible. Emit a plain-language explanation and continue
             // (the render will produce zero vertices, which is correct).
-            if (allPositive) {
-              logger.warn(
-                'renderSDF: no visible surface found anywhere in [-20, 20]. ' +
-                'The result may be geometrically empty — for example, ' +
-                'rDifference of two identical shapes is always empty. ' +
-                'Check that the shapes actually overlap for intersection ' +
-                'or difference operations, and that the blend is wired correctly.'
-              );
-            } else {
-              logger.warn(
-                'renderSDF: shape fills the entire search area with no visible ' +
-                'boundary. The SDF may not have a zero crossing — the shape ' +
-                'may be extremely large or the operation may produce an ' +
-                'always-negative result.'
-              );
-            }
+            // Nothing was seen on the coarse grids. That does NOT mean nothing will be drawn: a wall thinner than the grid spacing slips between the grid
+            // points. The full-resolution scan below decides, and the warning (if any) comes after it, once we know whether anything was drawn.
+            this._emptyHint = allPositive ? 'outside' : 'inside';
             // Fall through — attempt the render anyway. The user may have
             // deliberately unusual geometry or custom bounds set elsewhere.
           }
@@ -2967,6 +2924,20 @@ export class SceneManager {
     }
 
     const threeObj = this._buildSchurObject(null, method, sdfFn, bounds2D, null, _renderResolution);
+    if (this._emptyHint) {
+      let drawnVertices = 0;
+      threeObj.traverse((o) => { if (o.geometry && o.geometry.attributes && o.geometry.attributes.position) drawnVertices += o.geometry.attributes.position.count; });
+      if (drawnVertices === 0) {
+        logger.warn(
+          'renderSDF: the flat view found nothing to draw. It shows only the slice of the scene at z = 0, so a 3D shape that does not ' +
+          'cross that slice is invisible here: try the GLSL or Ray March view. ' +
+          (this._emptyHint === 'outside'
+            ? 'The result may also really be empty, for example the difference of two identical shapes; for an intersection or a difference, check that the shapes overlap.'
+            : 'The slice may be completely filled, with no boundary to draw.')
+        );
+      }
+      this._emptyHint = null;
+    }
     const entry    = {
       instance: { computeSDF: sdfFn, family: 'region' },
       type:     'schur',
@@ -3198,9 +3169,14 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     this._lastRayMarchSource = null;
   }
 
-  _applyRayMarchQualityForSource(source) {
-    const hasDifference = source.includes('rDifference(') ||
-      (source.includes('schurBlend') && source.includes('"difference"'));
+  _applyRayMarchQualityForSource(fullSource) {
+    // Judge only the node functions the graph generated (they start at the first
+    // "float sdf_"), never the shared preamble, which defines every helper in every scene.
+    const bodyStart = fullSource.search(/^float sdf_/m);
+    const source = bodyStart >= 0 ? fullSource.slice(bodyStart) : fullSource;
+
+    // A real CALL to rDifference, not its definition.
+    const hasDifference = /\brDifference\(/.test(source);
 
     const hasRiskyMapper = (
       source.includes('exponentialMapper') ||
@@ -3219,7 +3195,7 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     // which is exactly what turned "animated noise + one embed" into a
     // near-hang.
     const hasEmbed        = source.includes('embedNode');
-    const hasEmbedEngrave = hasEmbed && source.includes('(engrave,');
+    const hasEmbedEngrave = hasEmbed && (source.includes('(engrave,') || source.includes('(-rUnion(-dHost'));
     const hasEmbedEmbossOnly = hasEmbed && !hasEmbedEngrave;
 
     const hasWarp = !hasDifference && !hasRiskyMapper && !hasEmbed && (
@@ -3640,6 +3616,10 @@ _adaptRenderScale2D(scaleCap = 1.0) {
 
     // Create Three.js mesh proxy
     object = prim.createObject();
+
+    // Registering the shape above may put a fresh, default node into the graph under the same id. That replaces the loaded node and
+    // wipes its transform, its painted region and any setting the constructor does not take. Put the loaded node back.
+    if (stateStore.nodeGraph.nodes.get(id) !== node) stateStore.nodeGraph.nodes.set(id, node);
     this._applyNodeTransformToMesh(id, object);
 
     return { instance: prim, type, object };
@@ -3657,7 +3637,7 @@ _adaptRenderScale2D(scaleCap = 1.0) {
     const graph = stateStore.nodeGraph;
     // Only register if not already present (idempotent)
     if (!graph.nodes.has(prim.id)) {
-      graph.addNode(nodeType, { ...params, ...extraParams }, uiPos, prim.id);
+      graph.addNode(nodeType, { ...params, ...(this._pendingExtraParams || {}) }, uiPos, prim.id);
     }
   }
 
@@ -3769,8 +3749,9 @@ _adaptRenderScale2D(scaleCap = 1.0) {
       if (n.type === 'outputNode') outputNode = n;
     });
     const p    = outputNode?.params ?? {};
-    const bMin = p.boundsMin ?? -4;
-    const bMax = p.boundsMax ??  4;
+    const vb = this._viewBounds;   // the flat view's own widened window (see renderSDF); never written into the Output node
+    const bMin = Math.min(p.boundsMin ?? -4, vb ? vb.min : Infinity);
+    const bMax = Math.max(p.boundsMax ??  4, vb ? vb.max : -Infinity);
 
     if (dims === '3d') {
       const b = computeWorldBounds3D(bMin, bMax, p);

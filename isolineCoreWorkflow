@@ -1,0 +1,493 @@
+window.isolineCoreWorkflow = async function isolineCoreWorkflow(opts = {}) {
+  if (!opts.replaceScene) throw new Error('This test replaces the current scene. Save yours, then run it with { replaceScene: true }.');
+  const sm = window._sceneManager, ss = window._stateStore, graph = ss && ss.nodeGraph;
+  const API = window._isolineImport, nc = window._nodeCanvas, PS = window._persistence;
+  if (!sm || !graph || !API || !API.extraction || !nc || !PS) throw new Error('window._sceneManager, _stateStore, _isolineImport, _nodeCanvas or _persistence is missing: reload the page');
+  const X = API.extraction, ev = sm.evaluator, rm = sm.rayMarchRenderer, gl = rm._gl;
+  const o = { upAxis: 'Z', scale: 1, quick: false, thinnest: null, plainExport: true, paintAttempts: 10, frames: 20, dwellMs: 1500, siMaxMs: 120000, volMaxMs: 300000, baseline: true, saveBaseline: false, budgets: {}, ...opts };
+  // PROPOSED budgets (not agreed): edit here or pass { budgets: { exportMs: ... } }
+  const BUDGET = { importMs: 120000, volumePreviewMs: 30000, volumeFullMs: 120000, compileColdMs: 10000, frameMedianMs: 50, strokeBakeMs: 3000, saveMs: 15000, loadMs: 15000, exportMs: 600000, ...o.budgets };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitFor = async (fn, ms = 20000, stp = 100) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (fn()) return true; await sleep(stp); } return !!fn(); };
+  const nowSec = () => (performance.now() - sm._startTime) / 1000;
+  const mean = (a) => ({ x: a.reduce((s, p) => s + p.x, 0) / a.length, y: a.reduce((s, p) => s + p.y, 0) / a.length, z: a.reduce((s, p) => s + p.z, 0) / a.length });
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : NaN; };
+  const fmt = (ms) => (ms >= 10000 ? `${(ms / 1000).toFixed(0)} s` : ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
+  const dropToast = () => { const t = document.getElementById('nc-toast'); if (t) t.remove(); };
+
+  const rows = [], steps = [], M = {}, S = { stop: null };
+  const add = (task, name, ok, detail) => { rows.push({ task, name, ok: !!ok, detail: String(detail) }); console.log(`${ok ? '✅' : '❌'} [${task}] ${name}: ${detail}`); };
+  const note = (task, text) => { rows.push({ task, name: 'note', ok: true, info: true, detail: String(text) }); console.log(`ℹ️ [${task}] ${text}`); };
+  const fatal = (msg) => { const e = new Error(msg); e.fatal = true; return e; };
+  const step = async (name, fn) => {
+    if (S.stop) { note(name, `skipped: ${S.stop}`); return; }
+    const p0 = performance.now(), w0 = Date.now();
+    console.log(`\n━━━━ ${name} ━━━━`);
+    try { await fn(); } catch (e) { add(name, 'the step ran without an error', false, e && e.message ? e.message : e); if (e && e.fatal) S.stop = e.message; }
+    const perf = performance.now() - p0, wall = Date.now() - w0;
+    steps.push({ name, ms: Math.round(perf) });
+    if (wall - perf > 60000) note(name, `the machine appears to have slept during this step (${Math.round((wall - perf) / 1000)} s unaccounted for): its timings are unreliable`);
+  };
+  const budget = (task, label, ms, limit) => add(task, `${label} is within the proposed budget of ${fmt(limit)}`, ms <= limit, fmt(ms));
+
+  // ── a built-in fallback model, and the file ──
+  const V = [[0, 0, 0], [3, 0, 0], [0.5, 2.0, 0.4], [1.0, 0.6, 2.5]], FACES = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+  const toBinary = (tris) => { const buf = new ArrayBuffer(84 + 50 * tris.length), dv = new DataView(buf); dv.setUint32(80, tris.length, true); let off = 84; tris.forEach((t) => { off += 12; t.forEach((x) => { dv.setFloat32(off, x, true); off += 4; }); off += 2; }); return buf; };
+  let fileObj = o.file || null, bytes = o.buffer || null, fname = o.name || 'core-workflow.stl';
+  if (!fileObj && !bytes) {
+    console.log('📂 Choose an STL file (Cancel uses a small built-in test tetrahedron).');
+    fileObj = await new Promise((resolve) => { const i = document.createElement('input'); i.type = 'file'; i.accept = '.stl'; i.onchange = () => resolve(i.files[0] || null); i.oncancel = () => resolve(null); i.click(); });
+  }
+  if (fileObj) { bytes = await fileObj.arrayBuffer(); fname = fileObj.name; }
+  if (!bytes) { bytes = toBinary(FACES.map((f) => [...V[f[0]], ...V[f[1]], ...V[f[2]]])); fname = 'built-in-tetra.stl'; note('setup', 'no file chosen: using the built-in test tetrahedron'); }
+
+  // ── scene helpers ──
+  const SHAPES = new Set(['sphere', 'box', 'cylinder', 'capsule', 'torus', 'cone', 'plane', 'importedGeometry']);
+  const portOf = (n) => (SHAPES.has(n.type) ? 'sdf' : 'result');
+  const reset = () => { graph.clear(); ev.invalidate(); return sm._ensureOutputNode(); };
+  const clearOut = () => { const out = sm._ensureOutputNode(); (graph.getAllIncomingEdges(out.id, 'sdf') || []).slice().forEach((e) => graph.removeEdge(e.id)); return out; };
+  const toOutput = (node) => { const out = clearOut(); graph.addEdge(node.id, portOf(node), out.id, 'sdf'); ev.invalidate(); };
+  const fnOf = (node) => { ev.invalidate(); const r = ev.evaluate(node.id); return r.sdf || r.result; };
+  const addEmbed = (hostNode, guestNode, anchor, operation, extra) => {
+    const e = graph.addNode('embedNode', { operation, anchorX: anchor.x, anchorY: anchor.y, anchorZ: anchor.z, regionId: 0, guestConfigs: [], edgeSoftness: 0.25, seamSmoothness: 0, ...extra }, nc._nextCardPosition());
+    graph.addEdge(hostNode.id, portOf(hostNode), e.id, 'hostSdf'); if (guestNode) graph.addEdge(guestNode.id, 'sdf', e.id, 'guestSdf');
+    toOutput(e); return e;
+  };
+  const collectHits = (hostId, want) => {
+    const rect = sm._mountEl.getBoundingClientRect(), hits = []; let s = 987654321;
+    const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    for (let i = 0; i < 700 && hits.length < want; i++) {
+      const x = rect.left + (0.2 + 0.6 * rnd()) * rect.width, y = rect.top + (0.2 + 0.6 * rnd()) * rect.height, h = sm.pickSurfacePointOnNode(hostId, x, y);
+      if (h) hits.push({ sx: x, sy: y, hit: h });
+    }
+    return hits;
+  };
+  const placement = (fA, fB, c, R, N) => {
+    let sw = 0, sx = 0, sy = 0, sz = 0;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) for (let k = 0; k < N; k++) {
+      const p = { x: c.x + R * (2 * i / (N - 1) - 1), y: c.y + R * (2 * j / (N - 1) - 1), z: c.z + R * (2 * k / (N - 1) - 1) }, a = fA(p), b = fB(p);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const w = Math.abs(a - b); if (w > 1e-7) { sw += w; sx += w * p.x; sy += w * p.y; sz += w * p.z; }
+    }
+    return sw > 0 ? { err: dist({ x: sx / sw, y: sy / sw, z: sz / sw }, c), weight: sw } : null;
+  };
+  const soundness = (an, c0, rW, balls = 250, per = 8) => {
+    let s = 20240229; const rng = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    let viol = 0, checked = 0;
+    for (let b = 0; b < balls; b++) {
+      const r = [0.25, 0.12, 0.06, 0.03, 0.015][Math.floor(rng() * 5)] * rW;
+      const c = { x: c0.x + (rng() * 2 - 1) * 0.9 * rW, y: c0.y + (rng() * 2 - 1) * 0.9 * rW, z: c0.z + (rng() * 2 - 1) * 0.9 * rW }, bd = an.bound({ c, r });
+      for (let k = 0; k < per; k++) {
+        let dx, dy, dz; do { dx = rng() * 2 - 1; dy = rng() * 2 - 1; dz = rng() * 2 - 1; } while (dx * dx + dy * dy + dz * dz > 1);
+        const v = an.field({ x: c.x + dx * r, y: c.y + dy * r, z: c.z + dz * r }); checked++;
+        if (Number.isFinite(v) && (v < bd.lo - 1e-9 || v > bd.hi + 1e-9)) viol++;
+      }
+    }
+    return { viol, checked };
+  };
+  const stage = (label, expect, c0) => {
+    const an = X.analyzeField(graph, ev, { time: 0 });
+    if (!an.ok) { add('proof', `${label}: the analysis runs`, false, an.error); return; }
+    const sd = soundness(an, c0 || { x: 0, y: 0, z: 0 }, S.rW);
+    add('proof', `${label}: labelled ${expect}${expect === 'proven' ? ', and every real value lies inside its proven interval' : ''}`, an.label === expect && (expect !== 'proven' || sd.viol === 0), `label ${an.label}; ${sd.viol} of ${sd.checked} points outside`);
+  };
+
+  // ── views and the Ray March probe ──
+  const compiles = [], origCE = sm._onCompileEnd; sm._onCompileEnd = (ms) => { compiles.push(ms); if (origCE) origCE(ms); };
+  const goMode = async (mode) => { for (let g = 0; g < 5 && sm.renderMode !== mode; g++) { if (nc._renderModeBtn.disabled) nc._toggleRenderMode(); else nc._renderModeBtn.click(); await sleep(500); } return sm.renderMode === mode; };
+  const canvasOf = (mode) => (mode === 'rayMarch' ? rm._canvas : mode === 'glsl' ? sm.sdfRenderer._canvas : sm.renderer.domElement);
+  const pixelFraction = async (canvas) => {
+    const img = new Image(); img.src = canvas.toDataURL('image/png'); await img.decode();
+    const W = Math.min(img.width, 800), Hh = Math.round(img.height * W / img.width), c = document.createElement('canvas'); c.width = W; c.height = Hh;
+    const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, W, Hh);
+    const d = g.getImageData(0, 0, W, Hh).data, px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+    const cs = [px(0, 0), px(W - 1, 0), px(0, Hh - 1), px(W - 1, Hh - 1)], bg = [0, 1, 2].map((k) => cs.reduce((s, q) => s + q[k], 0) / 4);
+    let n = 0; for (let i = 0; i < W * Hh; i++) if (Math.abs(d[4 * i] - bg[0]) + Math.abs(d[4 * i + 1] - bg[1]) + Math.abs(d[4 * i + 2] - bg[2]) > 60) n++;
+    return n / (W * Hh);
+  };
+  const contourVertices = () => { let n = 0; const obj = sm.currentSchur && sm.currentSchur.object; if (obj && obj.traverse) obj.traverse((x) => { if (x.geometry && x.geometry.attributes && x.geometry.attributes.position) n += x.geometry.attributes.position.count; }); return n; };
+  const importedIds = () => [...graph.nodes.values()].filter((n) => n.type === 'importedGeometry' && n.params.assetId).map((n) => n.params.assetId);
+  const viewAll = async (label, task) => {
+    for (const [mode, nm] of [['marchingSquares', 'flat contour'], ['glsl', 'GLSL'], ['rayMarch', 'Ray March']]) {
+      if (!(await goMode(mode))) { add(task, `${label}: the mode button reaches the ${nm} view`, false, `stuck in ${sm.renderMode}`); continue; }
+      const c0 = compiles.length; nc._renderInPlace();
+      if (mode !== 'marchingSquares') { const t0 = performance.now(); while (importedIds().some((id) => !API.getVolume(id)) && performance.now() - t0 < o.volMaxMs) { nc._renderInPlace(); await sleep(300); } }
+      await sleep(o.dwellMs); nc._renderInPlace();
+      const cv = canvasOf(mode), cs = cv ? getComputedStyle(cv) : null, visible = !!cv && cs.display !== 'none' && cs.opacity !== '0';
+      if (mode === 'marchingSquares') { const n = contourVertices(); add(task, `${label}: the ${nm} view draws an outline`, visible && n > 0, `${n} outline vertices`); }
+      else {
+        const src = mode === 'glsl' ? sm._lastGLSLSource : sm._lastRayMarchSource, frac = cv ? await pixelFraction(cv) : 0;
+        add(task, `${label}: the ${nm} view compiles and shows the model`, visible && typeof src === 'string' && src.length > 0 && frac > 0.003, `shader ${typeof src === 'string' ? src.length : 0} characters; ${(frac * 100).toFixed(1)}% of the picture; compile ${fmt(compiles.slice(c0).reduce((a, b) => a + b, 0))}`);
+      }
+    }
+    await goMode('marchingSquares');
+  };
+  const rmProbe = async () => {
+    const was = sm._animating; if (was) sm.stop();
+    try {
+      if (sm.renderMode !== 'rayMarch') sm.setRenderMode('rayMarch');
+      ev.invalidate(); sm._boundingSphereCache = null; sm.frameAll(false); await sleep(250);
+      const w0 = performance.now(); let g = sm.glslEvaluator.generate(nowSec(), '3d');
+      while (g.source.includes('PLACEHOLDER') && performance.now() - w0 < o.volMaxMs) { await sleep(300); g = sm.glslEvaluator.generate(nowSec(), '3d'); }
+      sm._applyRayMarchQualityForSource(g.source);
+      rm.setRenderScale(1.0); rm.syncCamera(sm.camera, sm.controls); rm.setDetailScale(sm._computeEmbedDetailScale());
+      const px = new Uint8Array(4), c0 = performance.now(), r = rm.compile(g.source + '\n/* cold ' + Math.random() + ' */\n');   // a unique comment defeats the driver's shader cache
+      if (!r.ok) throw new Error('Ray March compile error: ' + String(r.error).slice(0, 200));
+      rm.render(g.uniforms, nowSec(), g.vecUniforms, g.intUniforms); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      const compileMs = performance.now() - c0, times = [];
+      for (let i = 0; i < o.frames; i++) { const f0 = performance.now(); rm.render(g.uniforms, nowSec(), g.vecUniforms, g.intUniforms); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); times.push(performance.now() - f0); }
+      sm._lastRayMarchSource = null; sm._rayMarchDirty = true;
+      return { tier: `${rm._maxSteps} x ${rm._stepScale}`, chars: g.source.length, compileMs, frameMs: median(times), worstMs: Math.max(...times) };
+    } finally { if (was) sm.start(); }
+  };
+
+  // ── reading and checking STL files ──
+  const parseSTL = (buf) => {
+    const dv = new DataView(buf), n = dv.getUint32(80, true); let vol = 0, bad = 0, checked = 0, header = '';
+    for (let i = 0; i < 80 && dv.getUint8(i) !== 0; i++) header += String.fromCharCode(dv.getUint8(i));
+    for (let t = 0; t < n; t++) {
+      const off = 84 + 50 * t, nx = dv.getFloat32(off, true), ny = dv.getFloat32(off + 4, true), nz = dv.getFloat32(off + 8, true), v = [];
+      for (let k = 0; k < 3; k++) v.push([dv.getFloat32(off + 12 + 12 * k, true), dv.getFloat32(off + 16 + 12 * k, true), dv.getFloat32(off + 20 + 12 * k, true)]);
+      const [a, b, c] = v;
+      vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+      if (t % 7 === 0) {
+        const ex = b[0] - a[0], ey = b[1] - a[1], ez = b[2] - a[2], fx = c[0] - a[0], fy = c[1] - a[1], fz = c[2] - a[2];
+        const cx = ey * fz - ez * fy, cy = ez * fx - ex * fz, cz = ex * fy - ey * fx, len = Math.hypot(cx, cy, cz);
+        if (len > 1e-4) { checked++; if (cx * nx + cy * ny + cz * nz < 0.9 * len) bad++; }
+      }
+    }
+    return { n, vol, bad, checked, header };
+  };
+  // the file as a slicer reads it: vertices joined by exact coordinates, then every edge counted
+  const fileTopology = (buf) => {
+    const dv = new DataView(buf), n = dv.getUint32(80, true), corners = 3 * n;
+    let size = 1024; while (size < 2 * n) size <<= 1;
+    const mask = size - 1, kx = new Uint32Array(size), ky = new Uint32Array(size), kz = new Uint32Array(size), vid = new Int32Array(size).fill(-1), ids = new Int32Array(corners);
+    let Vn = 0;
+    for (let t = 0; t < n; t++) {
+      const off = 84 + 50 * t + 12;
+      for (let m = 0; m < 3; m++) {
+        let x = dv.getUint32(off + 12 * m, true), y = dv.getUint32(off + 12 * m + 4, true), z = dv.getUint32(off + 12 * m + 8, true);
+        if (x === 0x80000000) x = 0; if (y === 0x80000000) y = 0; if (z === 0x80000000) z = 0;
+        let h = (Math.imul(x, 0x9E3779B1) ^ Math.imul(y, 0x85EBCA77) ^ Math.imul(z, 0xC2B2AE3D)) >>> 0; h = Math.imul(h ^ (h >>> 15), 0x2C1B3C6D) >>> 0; h &= mask;
+        while (vid[h] !== -1 && !(kx[h] === x && ky[h] === y && kz[h] === z)) h = (h + 1) & mask;
+        if (vid[h] === -1) { if (Vn > 0.9 * size) return { error: 'too many distinct vertices (the file is not welded)' }; vid[h] = Vn++; kx[h] = x; ky[h] = y; kz[h] = z; }
+        ids[3 * t + m] = vid[h];
+      }
+    }
+    const keys = new Float64Array(corners); let kn = 0, degenerate = 0;
+    const edge = (a, b) => { if (a !== b) keys[kn++] = (Math.min(a, b) * Vn + Math.max(a, b)) * 2 + (a < b ? 0 : 1); };
+    for (let t = 0; t < n; t++) { const a = ids[3 * t], b = ids[3 * t + 1], c = ids[3 * t + 2]; if (a === b || b === c || a === c) degenerate++; edge(a, b); edge(b, c); edge(c, a); }
+    const sorted = keys.subarray(0, kn).sort();
+    let boundary = 0, nonManifold = 0, inconsistent = 0;
+    for (let i = 0; i < kn;) {
+      const base = Math.floor(sorted[i] / 2); let j = i + 1; while (j < kn && Math.floor(sorted[j] / 2) === base) j++;
+      const count = j - i;
+      if (count === 1) boundary++; else if (count === 2) { if (!(sorted[i] % 2 === 0 && sorted[i + 1] % 2 === 1)) inconsistent++; } else nonManifold++;
+      i = j;
+    }
+    return { triangles: n, vertices: Vn, boundary, nonManifold, inconsistent, degenerate };
+  };
+
+  // ── exporting ──
+  const failText = (r) => (r.report ? `${r.report.label}; ${r.report.mesh.triangles} triangles, ${r.report.mesh.parts} part(s); ${r.report.checks.filter((c) => !c.pass).map((c) => c.name.slice(0, 60) + ' (' + c.detail + ')').join('; ') || 'every check passed'}` : `${r.status}: ${r.reason}`);
+  const EXP = { frame: 'zup' };   // the Export window starts on Z up, so this tests what a user gets
+  const outP = sm._ensureOutputNode().params, span = (outP.boundsMax ?? 4) - (outP.boundsMin ?? -4);
+  if (o.thinnest) EXP.thinnest = o.thinnest; else if (o.quick) EXP.thinnest = 0.0087 * span;
+  const verifyFile = async (label, res) => {
+    if (!res || !res.stl) { add('file', `${label}: a file was produced`, false, res ? `${res.status}: ${res.reason}` : 'no result'); return; }
+    const buf = res.stl, rep = res.report, f = parseSTL(buf);
+    add('file', `${label}: the STL has exactly the expected size and triangle count`, buf.byteLength === 84 + 50 * f.n && f.n === rep.mesh.triangles, `${(buf.byteLength / 1048576).toFixed(1)} MB, ${f.n} triangles (report ${rep.mesh.triangles})`);
+    add('file', `${label}: the header carries the fingerprint, and the stored volume matches the report`, f.header.includes(rep.provenance.construction.fingerprint.slice(0, 8)) && f.vol > 0 && Math.abs(f.vol - rep.mesh.volume) <= 1e-3 * Math.abs(rep.mesh.volume), `header "${f.header}"; file volume ${f.vol.toFixed(5)} vs report ${rep.mesh.volume}; ${f.bad} of ${f.checked} sampled normals off`);
+    const topo = fileTopology(buf);
+    add('file', `${label}: read back the way a slicer reads it, the file is watertight`, !topo.error && topo.boundary === 0 && topo.nonManifold === 0 && topo.inconsistent === 0, topo.error ? topo.error : `${topo.vertices} vertices joined; ${topo.boundary} open edges, ${topo.nonManifold} edges used 3+ times, ${topo.inconsistent} inconsistent, ${topo.degenerate} zero-size triangles`);
+    // does the file lie on the scene's own surface? (the scene as the export saw it: a private copy, frozen parts rebuilt live)
+    const fld = X.makeSnapshot(graph, { time: rep.time }).evaluator.getRootSDF(), dv = new DataView(buf), h = rep.settings.cell, stride = Math.max(1, Math.floor(f.n / 300)), devs = [];
+    for (let t = 0; t < f.n; t += stride) {
+      let X0 = 0, Y0 = 0, Z0 = 0; for (let k = 0; k < 3; k++) { const off = 84 + 50 * t + 12 + 12 * k; X0 += dv.getFloat32(off, true) / 3; Y0 += dv.getFloat32(off + 4, true) / 3; Z0 += dv.getFloat32(off + 8, true) / 3; }
+      const p = rep.provenance.frameKey === 'zup' ? { x: X0, y: Z0, z: -Y0 } : { x: X0, y: Y0, z: Z0 };   // undo the quarter turn of the Z-up file
+      const v = fld(p, [], rep.time); if (Number.isFinite(v)) devs.push(Math.abs(v));
+    }
+    devs.sort((a, b) => a - b); const p99 = devs[Math.min(devs.length - 1, Math.floor(0.99 * (devs.length - 1)))];
+    add('file', `${label}: the file lies on the scene's own surface (99% of sampled triangles within 1.5 cells)`, devs.length > 50 && p99 <= 1.5 * h, `${devs.length} triangles sampled; 99th percentile ${p99.toExponential(2)} vs cell ${h.toPrecision(3)}`);
+  };
+  const exportAndVerify = async (label, srcVolume, metricName) => {
+    const t0 = performance.now(), friction = []; let opt = { ...EXP }, res = null, lastLog = '';
+    for (let i = 0; i < 4; i++) {
+      res = await sm.exportRun({ ...opt, onProgress: (p) => { const key = `${p.stage}${Math.floor((p.fraction ?? 0) * 5)}`; if (key !== lastLog) { lastLog = key; console.log(`   [${label}] ${p.stage} ${Math.round(100 * (p.fraction ?? 0))}%`); } } });
+      if (res.status !== 'needsDecision') break;
+      const k = res.needs.kind; friction.push(`${k}: ${res.needs.message.slice(0, 180)}`);
+      if (k === 'tooBig' && res.needs.suggestedThinnest) opt.thinnest = res.needs.suggestedThinnest;
+      else if (k === 'regionEdge') opt.acknowledgeRegionEdge = true;
+      else if (k === 'memory') opt.thinnest = ((res.preflight && res.preflight.thinnest) || 0.05) * 1.5;
+      else break;
+    }
+    const totalMs = performance.now() - t0; M[metricName] = totalMs;
+    const rep = res.report;
+    add(label, 'the export completes with every check passed', res.ok && res.status === 'done', failText(res));
+    if (rep) {
+      add(label, 'the result is labelled proven', rep.label === 'proven', `${rep.label}${rep.notes && rep.notes.length ? '; ' + rep.notes.slice(0, 2).join(' | ').slice(0, 200) : ''}`);
+      add(label, 'the mesh is closed and a proper surface, and the independent line check agrees', rep.mesh.closed && rep.mesh.manifold && (!rep.secondOpinion || rep.secondOpinion.pass), `parts ${rep.mesh.parts}; second opinion ${rep.secondOpinion ? `${rep.secondOpinion.missing} missing, ${rep.secondOpinion.extra} extra, ${rep.secondOpinion.wrongDirection} wrong way` : 'off'}`);
+      if (srcVolume) add(label, 'the exported volume matches the source mesh (within 5%): overlapping shells would show here', Math.abs(rep.mesh.volume - srcVolume) <= 0.05 * srcVolume, `exported ${rep.mesh.volume}, source ${srcVolume.toFixed(5)}`);
+      const est = rep.estimate && rep.estimate.triangles ? rep.estimate.triangles / rep.mesh.triangles : NaN;
+      add(label, 'the pre-flight estimate was within 40% of the real triangle count', est > 0.6 && est < 1.4, `estimated ${rep.estimate && rep.estimate.triangles}, real ${rep.mesh.triangles}`);
+      const tm = rep.timings; note(label, `timings: preflight ${fmt(tm.preflightMs)}, search ${fmt(tm.searchMs)}, thin-feature check ${fmt(tm.thinFeatureCheckMs || 0)}, mesh ${fmt(tm.buildMs)}, checks ${fmt(tm.checkMs)}, second opinion ${fmt(tm.secondOpinionMs || 0)}; thinnest feature ${rep.settings.thinnestFeature} (${rep.settings.thinnestBasis})`);
+      rep.warnings.forEach((w) => note(label, `report warning: ${w}`));
+    }
+    if (friction.length) note(label, `the export needed ${friction.length} decision(s) a user would have to make: ${friction.join(' || ')}`);
+    budget(label, 'the export (everything, to the finished file)', totalMs, BUDGET.exportMs);
+    await verifyFile(label, res);
+    return res;
+  };
+
+  // ── comparing scenes ──
+  const snap = () => JSON.parse(JSON.stringify(graph.serialize()));
+  const norm = (g) => ({ nodes: Object.fromEntries([...g.nodes].map((n) => [`${n.type}#${n.id}`, n])), edges: Object.fromEntries([...g.edges].map((e) => [`edge#${e.id}`, e])) });
+  const diffOf = (a, b) => {
+    const out = [];
+    const walk = (x, y, path) => {
+      if (out.length >= 40 || x === y || path.endsWith('.uiPos')) return;          // where cards sit on the canvas is not scene content
+      if (typeof x === 'number' && typeof y === 'number' && Math.abs(x - y) < 1e-12) return;
+      if (x === null || y === null || typeof x !== 'object' || typeof y !== 'object') { out.push(`${path}: ${JSON.stringify(x)} -> ${JSON.stringify(y)}`.slice(0, 150)); return; }
+      new Set([...Object.keys(x), ...Object.keys(y)]).forEach((k) => walk(x[k], y[k], `${path}.${k}`));
+    };
+    walk(norm(a), norm(b), 'graph'); return out;
+  };
+  const say = (d) => (d.length ? `${d.length} difference(s): ${d.slice(0, 10).join(' | ')}` : 'identical');
+  const exportKey = async () => { const pre = await sm.exportPreflight({}); return pre.ok ? { region: pre.region, thinnest: pre.thinnest, triangles: pre.estimate && pre.estimate.triangles, label: pre.label } : { error: pre.error }; };
+
+  // ── set-up and restore ──
+  const saved = graph.serialize(), wasAnimating = sm._animating, prevMode = sm.renderMode, oldPrompt = window.prompt, oldAlert = window.alert;
+  const scenesBefore = new Set(await PS.listScenes()), assetsBefore = new Set(API.listAssets().map((a) => a.id));
+  const errors = [], devNoise = [], origErr = console.error;
+  console.error = (...a) => { const t = a.map(String).join(' '); (/webpack-dev-server/.test(t) ? devNoise : errors).push(t.slice(0, 300)); origErr.apply(console, a); };
+  const onWinErr = (e) => { const t = String((e && e.message) || e); if (!/webpack-dev-server/.test(t)) errors.push(t.slice(0, 300)); };
+  window.addEventListener('error', onWinErr);
+  let wake = null; try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch (e) { /* best effort */ }
+  const runStart = performance.now();
+
+  try {
+    // ═════ 1. import, through the Import window ═════
+    await step('import', async () => {
+      reset();
+      if (typeof nc._openImportDialog !== 'function') throw fatal('the Import window is missing (apply the NodeCanvas edits 6a to 6e)');
+      const t0 = performance.now();
+      nc._openImportDialog(fileObj || new File([bytes], fname));
+      const dlg = document.getElementById('nc-import-dialog'); if (!dlg) throw fatal('the Import window did not open');
+      dlg.querySelector('[data-role=orientation]').value = o.upAxis; dlg.querySelector('[data-role=scale]').value = String(o.scale);
+      dlg.querySelector('[data-role=import]').click();
+      await waitFor(() => dlg.dataset.state === 'refused' || dlg.dataset.state === 'done', 900000, 200);
+      M.importMs = performance.now() - t0;
+      const text = dlg.querySelector('[data-role=report]').textContent, state = dlg.dataset.state;
+      dlg.querySelector('[data-role=close]').click();
+      add('import', 'the Import window accepts the file', state === 'done', state === 'done' ? `done in ${fmt(M.importMs)}` : text.split('\n').slice(0, 4).join(' | ').slice(0, 300));
+      if (state !== 'done') throw fatal('the model was refused by the importer');
+      budget('import', 'the import (choosing the file to the model on screen)', M.importMs, BUDGET.importMs);
+      text.split('\n').filter((l) => l.startsWith('!')).forEach((l) => note('import', `import warning: ${l.slice(0, 220)}`));
+      S.imp = [...graph.nodes.values()].filter((n) => n.type === 'importedGeometry').pop();
+      S.id = S.imp.params.assetId; S.rW = sm.estimateNodeRadius(S.imp.id); S.host = S.imp;
+      const a = API.getAsset(S.id), st = a.geometry.stats; S.triangles = st.triangles;
+      S.srcVolume = Math.abs(st.volume || 0) * Math.pow(Math.abs(S.imp.transform.scale ?? 1), 3);
+      note('import', `${st.triangles} triangles, ${st.vertices} vertices, ${st.components} part(s), ${st.cavities} cavities, genus ${JSON.stringify(st.componentGenus)}, ${st.degenerateTriangles} zero-area triangles, policy ${a.geometry.source.topologyPolicy}; size ${a.geometry.bounds.size.map((v) => +v.toPrecision(4)).join(' x ')}; model radius on screen ${S.rW.toFixed(3)}`);
+      sm._boundingSphereCache = null; sm.frameAll(false); await sleep(250);
+    });
+
+    await step('identity', async () => {
+      const v = await API.verifyAsset(S.id);
+      add('identity', 'the stored mesh still matches its fingerprint', v.ok, v.ok ? 'verified' : `expected ${String(v.expected).slice(0, 12)}, got ${String(v.actual).slice(0, 12)}`);
+      note('identity', `memory held by imported models: ${API.memory().totalMegabytes} MB`);
+    });
+
+    await step('selfIntersection', async () => {
+      const t0 = performance.now(), h = API.checkSelfIntersection(S.id, {});
+      const r = await Promise.race([h.promise, new Promise((res) => setTimeout(() => res('timeout'), o.siMaxMs))]);
+      if (r === 'timeout') { h.cancel(); await h.promise; }
+      const st = h.state;
+      note('selfIntersection', `status ${st.status} after ${fmt(performance.now() - t0)}: ${st.intersectionCount} intersecting pair(s) found, ${st.pairTests} pair tests, ${Math.round(100 * st.progress)}% examined, ${st.degenerateSkipped} zero-area triangles skipped${st.reason ? '; ' + st.reason : ''}`);
+      add('selfIntersection', 'the check ran and gave a definite answer (completed)', st.status === 'completed', `${st.status}; ${st.detected === true ? 'INTERSECTIONS FOUND: the volume comparison in the plain export shows whether they matter' : st.detected === false ? 'none found' : 'unknown'}`);
+    });
+
+    await step('volume', async () => {
+      const d = API.setVolumeDefaults({}), t0 = performance.now(); let tPrev = null, tFull = null;
+      sm.glslEvaluator.generate(nowSec(), '3d');   // asking for the shader starts the bake
+      while (performance.now() - t0 < o.volMaxMs) {
+        const a = API.listAssets().find((x) => x.id === S.id);
+        if (a && a.volume && tPrev === null) tPrev = performance.now() - t0;
+        if (a && a.volume && a.volume.resolutionUsed > (d.previewResolution || 0) && a.bake === 'completed') { tFull = performance.now() - t0; break; }
+        await sleep(250);
+      }
+      M.volumePreviewMs = tPrev ?? o.volMaxMs; M.volumeFullMs = tFull ?? o.volMaxMs;
+      add('volume', 'a distance volume appears (the Ray March view stops showing a stand-in box)', tPrev !== null, tPrev !== null ? fmt(tPrev) : 'not within the limit');
+      add('volume', 'the full-resolution volume finishes', tFull !== null, tFull !== null ? fmt(tFull) : 'not within the limit');
+      if (tPrev !== null) budget('volume', 'the first volume', tPrev, BUDGET.volumePreviewMs);
+      if (tFull !== null) budget('volume', 'the full volume', tFull, BUDGET.volumeFullMs);
+    });
+
+    await step('views', async () => {
+      await viewAll('the plain model', 'views');
+      const p = await rmProbe(); S.probePlain = p; M.compileColdPlainMs = p.compileMs; M.frameMedianPlainMs = p.frameMs;
+      note('views', `plain model, Ray March: tier ${p.tier}, shader ${p.chars} characters, cold compile ${fmt(p.compileMs)}, frame ${p.frameMs.toFixed(1)} ms median (worst ${p.worstMs.toFixed(1)})`);
+      budget('views', 'the cold shader compile (plain model)', p.compileMs, BUDGET.compileColdMs);
+      add('views', 'the frame time (plain model) is within the proposed budget', p.frameMs <= BUDGET.frameMedianMs, `${p.frameMs.toFixed(1)} ms vs ${BUDGET.frameMedianMs} ms`);
+      await goMode('marchingSquares');
+      stage('the plain model', 'proven', { x: 0, y: 0, z: 0 });
+    });
+
+    if (o.plainExport) await step('plain export', async () => { await exportAndVerify('plain export', S.srcVolume, 'exportPlainMs'); });
+
+    // ═════ 2. Vary > Noise, then Freeze ═════
+    await step('vary', async () => {
+      const imp = S.imp, fPlain = fnOf(imp);
+      nc._setSelected(imp.id); nc._addVaryNoise(); await sleep(400); dropToast();
+      const noise = [...graph.nodes.values()].filter((n) => n.type === 'noiseDisplaceNode').pop(), out = sm._ensureOutputNode();
+      add('vary', 'Vary > Noise creates a Noise block between the model and the Output', !!noise && (graph.getOutgoingEdges(imp.id, 'sdf') || []).some((e) => e.toNode === noise.id) && (graph.getAllIncomingEdges(out.id, 'sdf') || []).some((e) => e.fromNode === noise.id), noise ? 'chained' : 'no block was created');
+      if (!noise) throw fatal('Vary > Noise did not create a block');
+      S.noise = noise; S.host = noise;
+      ['amplitude', 'frequency', 'animated', 'speed'].forEach((k, i) => graph.updateNodeParam(noise.id, k, [0.012 * S.rW, 5 / S.rW, 'yes', 0.4][i])); ev.invalidate();
+      let s = 777; const rnd = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+      const pts = []; for (let i = 0; i < 4000 && pts.length < 80; i++) { const p = { x: (rnd() * 2 - 1) * 1.1 * S.rW, y: (rnd() * 2 - 1) * 1.1 * S.rW, z: (rnd() * 2 - 1) * 1.1 * S.rW }; if (Math.abs(fPlain(p)) < 0.2 * S.rW) pts.push(p); }
+      const a1 = X.analyzeField(graph, ev, { time: 0.5 }), a2 = X.analyzeField(graph, ev, { time: 2.5 });
+      add('vary', 'while varying, the export snapshot names the time and the block that changes', a1.ok && a1.timeDependent.some((x) => x.id === noise.id), a1.ok ? a1.timeDependent.map((x) => `#${x.id} ${x.type}`).join(', ') || 'nothing listed' : a1.error);
+      const dPlain = Math.max(0, ...pts.map((p) => Math.abs(a1.field(p) - fPlain(p)))), dTime = Math.max(0, ...pts.map((p) => Math.abs(a1.field(p) - a2.field(p))));
+      add('vary', 'the noise changes the surface, and differently at different times', pts.length > 10 && dPlain > 1e-6 && dTime > 1e-6, `${pts.length} points near the surface; largest change from the plain model ${dPlain.toExponential(2)}, between two times ${dTime.toExponential(2)}`);
+      nc._toggleFreezeVaryNode(noise.id); await sleep(400); dropToast(); ev.invalidate();
+      const a3 = X.analyzeField(graph, ev, { time: 0.5 }), a4 = X.analyzeField(graph, ev, { time: 2.5 }), dFrozen = Math.max(0, ...pts.map((p) => Math.abs(a3.field(p) - a4.field(p))));
+      add('vary', 'Freeze stops the variation: the same surface at any time, and nothing listed as time-dependent', graph.nodes.get(noise.id).params.animated === 'no' && a3.timeDependent.length === 0 && dFrozen < 1e-9, `animated=${graph.nodes.get(noise.id).params.animated}; ${a3.timeDependent.length} time-dependent; change between two times ${dFrozen.toExponential(2)}`);
+      stage('the frozen noise', 'proven', { x: 0, y: 0, z: 0 });
+    });
+
+    // ═════ 3. paint a stroke and emboss it ═════
+    await step('paint', async () => {
+      const host = S.host;
+      sm._boundingSphereCache = null; sm.frameAll(false); await sleep(250);
+      const hits = collectHits(host.id, 30); S.hits = hits;
+      if (hits.length < 3) throw new Error(`only ${hits.length} surface point(s) could be picked on screen: the model may be too small or too thin to paint`);
+      graph.updateNodeMask(host.id, 'falloffRadius', 0.03 * S.rW);
+      const tryStroke = (pick, stp, axis) => {
+        const samples = [], world = [];
+        for (let k = -4; k <= 4; k++) {
+          const sx = pick.sx + (axis === 'x' ? k * stp : 0), sy = pick.sy + (axis === 'y' ? k * stp : 0), smp = sm.paintSampleAtScreenPosition(host.id, sx, sy);
+          if (!smp) continue; const w = sm.pickSurfacePointOnNode(host.id, sx, sy); if (w) { samples.push(smp); world.push(w); }
+        }
+        const t0 = performance.now(), ok = samples.length >= 3 && sm.bakeGeodesicMaskForNode(host.id, samples, [], [], []);
+        return { ok: !!ok, ms: performance.now() - t0, n: samples.length, samples, world, pick };
+      };
+      const plans = [[6, 'x'], [3, 'y'], [10, 'x'], [4, 'y']], count = Math.min(o.paintAttempts, hits.length), attempts = [];
+      for (let i = 0; i < count; i++) attempts.push(tryStroke(hits[Math.floor(i * hits.length / count)], ...plans[i % plans.length]));
+      const good = attempts.filter((a) => a.ok), rate = good.length / attempts.length;
+      add('paint', 'at least one stroke can be painted and baked', good.length > 0, `${good.length} of ${attempts.length} strokes baked; samples picked per stroke ${attempts.map((a) => a.n).join(',')}`);
+      add('paint', 'painting is reliable on this model (at least half of the strokes bake)', rate >= 0.5, `${Math.round(100 * rate)}% of strokes baked: a stroke that does not bake shows the user "Could not refine the painted region"`);
+      if (!good.length) throw fatal('no stroke could be baked, so the paint-based steps cannot run');
+      M.strokeBakeMs = median(good.map((a) => a.ms)); budget('paint', 'baking one stroke (median)', M.strokeBakeMs, BUDGET.strokeBakeMs);
+      const first = good[0]; sm.bakeGeodesicMaskForNode(host.id, first.samples, [], [], []);   // leave the first good stroke as the painted region
+      const mk = graph.nodes.get(host.id).mask; add('paint', 'the painted region is stored on the model', !!mk && mk.samples && mk.samples.length > 0, `${mk && mk.samples ? mk.samples.length : 0} samples`);
+      S.painted = mean(first.world); const strokeLen = dist(first.world[0], first.world[first.world.length - 1]);
+      const fBefore = fnOf(host), emb = addEmbed(host, null, first.pick.hit, 'emboss', { width: 0.03 * S.rW, depth: 0.05 * S.rW, edgeSoftness: 0.15 });
+      const fAfter = fnOf(emb), pl = placement(fBefore, fAfter, S.painted, 1.5 * strokeLen + 0.1 * S.rW, 28), tol = 0.5 * strokeLen + 0.05 * S.rW;
+      add('paint', 'the stroke emboss changes the surface, centred on the painted stroke', !!pl && pl.err <= tol, pl ? `centre ${pl.err.toFixed(3)} from the stroke (limit ${tol.toFixed(3)})` : 'no change anywhere near the stroke');
+      S.tail = emb; stage('after the stroke emboss', 'proven', S.painted);
+    });
+
+    // ═════ 4. a guest shape engraved at another place ═════
+    await step('guest', async () => {
+      const far = S.hits.reduce((b, h) => (dist(h.hit, S.painted) > dist(b.hit, S.painted) ? h : b), S.hits[0]);
+      const guest = graph.addNode('sphere', { radius: 0.05 * S.rW }, nc._nextCardPosition()), base = S.tail, fBefore = fnOf(base);
+      const eng = addEmbed(base, guest, far.hit, 'engrave', { depth: 0.08 * S.rW, regionSize: 0.2 * S.rW }), fAfter = fnOf(eng);
+      const pl = placement(fBefore, fAfter, far.hit, 0.5 * S.rW, 28);
+      add('guest', 'the guest engrave changes the surface, centred on the chosen point', !!pl && pl.err <= 0.3 * S.rW, pl ? `centre ${pl.err.toFixed(3)} from the point (limit ${(0.3 * S.rW).toFixed(3)})` : 'no change anywhere near the point');
+      S.tail = eng; stage('after the guest engrave', 'proven', far.hit);
+    });
+
+    // ═════ 5. freeze the result as a macro: it must not change the export ═════
+    await step('macro', async () => {
+      const coarse = { frame: 'isoline', buildStl: false, thinnest: 0.0125 * span, acknowledgeRegionEdge: true, allowOverCap: true };
+      const before = await sm.exportRun(coarse);
+      let fr = null; try { fr = sm.freezeNode(S.tail.id, { resolution: 24 }); if (fr && typeof fr.then === 'function') fr = await fr; } catch (e) { fr = { error: e.message }; }
+      add('macro', 'freezing the result as a macro works', !!graph.nodes.get(S.tail.id)._macro, fr && fr.error ? fr.error : 'a macro was created');
+      ev.invalidate();
+      const after = await sm.exportRun(coarse);
+      add('macro', 'the export is unchanged by the freeze (same fingerprint and triangles, checked at a coarse setting)', !!before.report && !!after.report && before.report.provenance.construction.fingerprint === after.report.provenance.construction.fingerprint && before.report.mesh.triangles === after.report.mesh.triangles, before.report && after.report ? `${before.report.mesh.triangles} vs ${after.report.mesh.triangles} triangles` : `${before.status} / ${after.status}`);
+      stage('with the frozen part', 'estimated', S.painted);
+    });
+
+    // ═════ 6. the final picture, in all three views ═════
+    await step('views (final)', async () => {
+      await viewAll('the finished scene', 'views');
+      const p = await rmProbe(); M.compileColdFinalMs = p.compileMs; M.frameMedianFinalMs = p.frameMs;
+      note('views', `finished scene, Ray March: tier ${p.tier}, shader ${p.chars} characters, cold compile ${fmt(p.compileMs)}, frame ${p.frameMs.toFixed(1)} ms median (worst ${p.worstMs.toFixed(1)})`);
+      budget('views', 'the cold shader compile (finished scene)', p.compileMs, BUDGET.compileColdMs);
+      add('views', 'the frame time (finished scene) is within the proposed budget', p.frameMs <= BUDGET.frameMedianMs, `${p.frameMs.toFixed(1)} ms vs ${BUDGET.frameMedianMs} ms`);
+      await goMode('marchingSquares');
+    });
+
+    // ═════ 7. save and load, three ways ═════
+    await step('saveLoad', async () => {
+      const before = snap(), A = await exportKey(), NAME = '__core_workflow_' + Date.now();
+      window.alert = () => {}; window.prompt = () => NAME;
+      let t0 = performance.now(); await PS.saveScene(graph, NAME, { renderMode: sm.renderMode }); M.saveMs = performance.now() - t0;
+      const rep = PS.saveScene.lastReport;
+      add('saveLoad', 'saving works', !!rep && rep.ok, rep && rep.ok ? `${rep.assetsSaved} model(s), ${rep.volumesSaved} baked volume(s), ${rep.macrosSaved} frozen part(s), ${(rep.bytesWritten / 1048576).toFixed(1)} MB in ${fmt(M.saveMs)}${rep.macrosNotSaved.length ? '; NOT saved as frozen: ' + JSON.stringify(rep.macrosNotSaved) : ''}` : JSON.stringify(rep && rep.error));
+      budget('saveLoad', 'saving', M.saveMs, BUDGET.saveMs);
+      API.listAssets().forEach((a) => API.removeAsset(a.id));   // as after a page reload: the models must come back from the library
+      const g2 = new graph.constructor(); t0 = performance.now(); const data = await PS.loadScene(NAME, g2); M.loadMs = performance.now() - t0;
+      const dClean = diffOf(before, JSON.parse(JSON.stringify(g2.serialize())));
+      add('saveLoad', 'loading into a clean graph gives the same scene (models restored from the library)', !!data && dClean.length === 0, data ? say(dClean) : 'loadScene returned nothing');
+      if (data && data.loadReport) { const lr = data.loadReport; add('saveLoad', 'every model came back, and the frozen part is restored', lr.missingAssets.length === 0 && (lr.macrosUnavailable || []).length === 0, `models restored ${lr.assetsRestored}, missing ${lr.missingAssets.length}; frozen parts restored ${lr.macrosRestored}, valid ${lr.macrosValid}, stale ${(lr.macrosStale || []).length}, unavailable ${(lr.macrosUnavailable || []).length}`); }
+      budget('saveLoad', 'loading', M.loadMs, BUDGET.loadMs);
+      API.listAssets().forEach((a) => API.removeAsset(a.id));
+      const btn = [...nc._overlay.querySelectorAll('button')].find((b) => b.textContent.trim().endsWith('Load'));
+      if (!btn) throw new Error('the Load button was not found');
+      btn.click(); await waitFor(() => graph.nodes.size === before.nodes.length && API.listAssets().length > 0, 60000); await sleep(2500);
+      const dBtn = diffOf(before, snap());
+      add('saveLoad', "the app's own Load button gives the same scene", dBtn.length === 0, say(dBtn));
+      add('saveLoad', 'the frozen part is present after loading', [...graph.nodes.values()].some((n) => n._macro), '');
+      const B = await exportKey();
+      add('saveLoad', 'the export pre-flight (region, thinnest feature, estimate) is the same after loading', JSON.stringify(A) === JSON.stringify(B), `before ${JSON.stringify(A)} | after ${JSON.stringify(B)}`);
+      window.prompt = oldPrompt; window.alert = oldAlert;
+      try { await PS.deleteScene(NAME); } catch (e) { /* best effort */ }
+    });
+
+    // ═════ 8. export the LOADED scene and check the file ═════
+    await step('final export', async () => { await exportAndVerify('final export', null, 'exportFinalMs'); });
+  } finally {
+    window.prompt = oldPrompt; window.alert = oldAlert; sm._onCompileEnd = origCE; console.error = origErr; window.removeEventListener('error', onWinErr);
+    try { for (const n of await PS.listScenes()) if (!scenesBefore.has(n) && (/^autosave-frozen-/.test(n) || /^__core_workflow_/.test(n))) await PS.deleteScene(n); } catch (e) { /* best effort */ }
+    try { graph.clear(); graph.deserialize(saved); ev.invalidate(); sm._refreshView(); } catch (e) { console.error('Could not restore the scene:', e.message); }
+    try { API.listAssets().forEach((a) => { if (!assetsBefore.has(a.id)) API.removeAsset(a.id); }); } catch (e) { /* ignore */ }
+    dropToast(); if (sm.renderMode !== prevMode) sm.setRenderMode(prevMode); if (wasAnimating && !sm._animating) sm.start();
+    try { if (wake) await wake.release(); } catch (e) { /* ignore */ }
+  }
+
+  add('errors', 'no console errors or uncaught exceptions during the run (dev-server connection messages ignored)', errors.length === 0, errors.length ? errors.slice(0, 3).join(' | ') : 'none');
+  if (devNoise.length) note('errors', `${devNoise.length} dev-server message(s) ignored, e.g. ${devNoise[0]}`);
+
+  // ── baseline: remember the timings, and flag a clear slowdown next time ──
+  const bkey = `isolineCoreBaseline:${fname}:${S.triangles || 0}:${o.thinnest || (o.quick ? 'quick' : 'default')}`;
+  if (o.baseline && !S.stop) {
+    let base = null; try { base = JSON.parse(localStorage.getItem(bkey) || 'null'); } catch (e) { /* none */ }
+    const slack = { importMs: 3000, volumePreviewMs: 3000, volumeFullMs: 5000, compileColdPlainMs: 500, compileColdFinalMs: 800, frameMedianPlainMs: 3, frameMedianFinalMs: 4, strokeBakeMs: 200, saveMs: 500, loadMs: 500, exportPlainMs: 10000, exportFinalMs: 10000 };
+    const factor = (k) => (/^volume/.test(k) ? 3 : 1.5);
+    if (base && !o.saveBaseline) {
+      Object.keys(slack).forEach((k) => { if (Number.isFinite(M[k]) && Number.isFinite(base.M[k])) add('baseline', `${k} has not slowed down against the saved baseline`, M[k] <= base.M[k] * factor(k) + slack[k], `now ${fmt(M[k])} vs baseline ${fmt(base.M[k])} (saved ${base.saved})`); });
+    } else if (rows.filter((r) => !r.info).every((r) => r.ok)) {
+      try { localStorage.setItem(bkey, JSON.stringify({ saved: new Date().toISOString().slice(0, 10), M })); note('baseline', 'this clean run was saved as the baseline for this model; later runs are compared with it'); } catch (e) { note('baseline', 'could not save the baseline: ' + e.message); }
+    } else note('baseline', 'no baseline saved: the run had failures');
+  }
+
+  // ── one result block ──
+  const real = rows.filter((r) => !r.info), pass = real.length > 0 && real.every((r) => r.ok) && !S.stop, tasks = [...new Set(real.map((r) => r.task))];
+  const lines = [
+    '===== ISOLINE CORE WORKFLOW RESULT: copy everything from here to the END line =====',
+    `RESULT: ${pass ? 'PASS' : 'FAIL'} (${real.filter((r) => r.ok).length}/${real.length}) on "${fname}" (${S.triangles || '?'} triangles) in ${fmt(performance.now() - runStart)}${S.stop ? ' | STOPPED: ' + S.stop : ''}`,
+    ...tasks.map((t) => { const rs = real.filter((r) => r.task === t); return `${t}: ${rs.every((r) => r.ok) ? 'PASS' : 'FAIL'} (${rs.filter((r) => r.ok).length}/${rs.length})`; }),
+    '', 'STEP TIMINGS: ' + steps.map((s) => `${s.name} ${fmt(s.ms)}`).join(' | '), '',
+    ...rows.map((r) => (r.info ? `note [${r.task}] ${r.detail}` : `${r.ok ? 'ok  ' : 'FAIL'} [${r.task}] ${r.name}  [${r.detail}]`)),
+    `JSON: ${JSON.stringify({ file: fname, triangles: S.triangles, metrics: M, rows })}`, '===== END =====',
+  ];
+  const text = lines.join('\n'); window.__coreWorkflowLast = text;
+  let copied = false; try { await navigator.clipboard.writeText(text); copied = true; } catch (e) { /* browser may refuse */ }
+  console.log(text); console.log(copied ? '(also on your clipboard: paste it into the chat)' : '(copy the block above, or run copy(window.__coreWorkflowLast))');
+  return 'finished';
+};

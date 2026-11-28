@@ -53,6 +53,7 @@
     import { RegionRegistry } from '../graph/RegionRegistry.js';
     import { maskHasContent, computeMaskDomeRadius } from '../utils/surfaceMask.js';
     import { getAnimationPortal } from '../animation/AnimationPortal.js';
+    import { formatImportReport } from '../import/ImportGeometry.js';
 
 
     // Types that are shown as cards in the canvas
@@ -519,6 +520,95 @@ function _isConvexPolygon(vertices) {
         document.body.appendChild(backdrop);
         document.addEventListener('keydown', onKey, true);
         runPreflight();
+    }
+
+    /**
+     * The Import window, for one chosen STL file. The person picks the file's "up" direction and a scale, presses Import, and reads the
+     * plain-language report (formatImportReport). A refused file shows every reason, and where in the file the defects are; nothing is
+     * added to the scene. data-role attributes are for the console tests; the window's data-state is 'ready' | 'running' | 'refused' | 'done'.
+     */
+    _openImportDialog(file) {
+        if (document.getElementById('nc-import-dialog')) return;
+        const mk = (tag, style = '', text = '') => { const e = document.createElement(tag); if (style) e.style.cssText = style; if (text) e.textContent = text; return e; };
+        const inputCss = 'background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); border-radius:4px; color:rgba(240,240,245,0.95); font-size:12px; padding:5px 7px; box-sizing:border-box;';
+        const btnCss = 'background:rgba(255,255,255,0.09); border:1px solid rgba(255,255,255,0.2); border-radius:5px; color:rgba(255,255,255,0.9); font-size:12px; padding:7px 14px; cursor:pointer;';
+        const labelCss = 'font-size:12px; color:rgba(220,220,230,0.85); margin-bottom:3px;';
+        const hintCss = 'font-size:11px; color:rgba(200,200,215,0.55); line-height:1.4; margin-top:3px;';
+
+        const backdrop = mk('div', 'position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:3500; display:flex; align-items:center; justify-content:center; pointer-events:auto;');
+        backdrop.id = 'nc-import-dialog'; backdrop.dataset.state = 'ready';
+        const box = mk('div', 'width:560px; max-width:94vw; max-height:90vh; overflow-y:auto; background:rgba(18,18,26,0.99); border:1px solid rgba(255,255,255,0.16); border-radius:10px; padding:18px 20px; box-shadow:0 12px 40px rgba(0,0,0,0.6); font-family:var(--font-sans, sans-serif); color:rgba(235,235,242,0.95);');
+        backdrop.appendChild(box);
+
+        const head = mk('div', 'display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;');
+        head.appendChild(mk('span', 'font-size:15px; font-weight:600;', `Import STL: ${file.name}`));
+        const closeBtn = mk('button', 'background:none; border:none; color:rgba(255,255,255,0.5); font-size:15px; cursor:pointer;', '✕');
+        closeBtn.dataset.role = 'close';
+        head.appendChild(closeBtn); box.appendChild(head);
+
+        const orient = document.createElement('select'); orient.style.cssText = inputCss + 'width:100%;'; orient.dataset.role = 'orientation';
+        [['Z', 'Z is up (Blender, most CAD and 3D-printing files)'], ['Y', "Y is up (Isoline's own frame)"]].forEach(([v, t]) => {
+            const o = document.createElement('option'); o.value = v; o.textContent = t; o.style.backgroundColor = '#1c1c22'; orient.appendChild(o);
+        });
+        const w1 = mk('div', 'margin-bottom:12px;');
+        w1.append(mk('div', labelCss, "Which way is up in the file?"), orient,
+            mk('div', hintCss, 'Most STL files are Z up. If the model arrives lying on its back, import it again with the other choice.'));
+        box.appendChild(w1);
+
+        const scaleIn = document.createElement('input'); scaleIn.type = 'number'; scaleIn.step = 'any'; scaleIn.min = '0'; scaleIn.value = '1';
+        scaleIn.style.cssText = inputCss + 'width:120px;'; scaleIn.dataset.role = 'scale';
+        const w2 = mk('div', 'margin-bottom:12px;');
+        w2.append(mk('div', labelCss, 'Scale'), scaleIn,
+            mk('div', hintCss, 'Use 0.001 for a file in millimetres that should be metres. The model is then fitted to a comfortable size on the canvas; the file itself is never changed.'));
+        box.appendChild(w2);
+
+        const report = mk('pre', 'display:none; font-size:12px; line-height:1.5; white-space:pre-wrap; margin:10px 0 0 0; padding:8px 10px; border-radius:5px; border:1px solid rgba(255,255,255,0.15); background:rgba(255,255,255,0.05); font-family:inherit;');
+        report.dataset.role = 'report';
+        const importBtn = mk('button', btnCss + 'background:rgba(90,150,255,0.28); border-color:rgba(130,180,255,0.65);', 'Import');
+        importBtn.dataset.role = 'import';
+        const row = mk('div', 'display:flex; gap:8px; align-items:center;'); row.appendChild(importBtn);
+        box.append(row, report);
+
+        const onKey = (e) => { if (e.key === 'Escape') { e.stopImmediatePropagation(); close(); } };
+        const close = () => { document.removeEventListener('keydown', onKey, true); backdrop.remove(); };
+        closeBtn.addEventListener('click', close);
+
+        const show = (text, isError) => {
+            report.style.display = '';
+            report.textContent = text;
+            report.style.borderColor = isError ? 'rgba(255,120,120,0.5)' : 'rgba(255,255,255,0.15)';
+            report.style.background = isError ? 'rgba(255,90,90,0.1)' : 'rgba(255,255,255,0.05)';
+        };
+
+        importBtn.addEventListener('click', async () => {
+            const scale = parseFloat(scaleIn.value);
+            if (!(scale > 0)) { show('The scale must be a number larger than 0.', true); return; }
+            importBtn.disabled = true; backdrop.dataset.state = 'running';
+            show('Reading and checking the file… (a large model can take a while)', false);
+            let out = null;
+            try {
+                const buf = await file.arrayBuffer();
+                this._undo.snapshot();
+                out = await this.sceneManager.importSTL(buf, { name: file.name, upAxis: orient.value, scale, uiPos: this._nextCardPosition() });
+            } catch (e) {
+                show(`The import failed unexpectedly: ${e && e.message ? e.message : e}`, true);
+                backdrop.dataset.state = 'refused'; importBtn.disabled = false;
+                return;
+            }
+            show(formatImportReport(out.result), !out.ok);
+            if (out.ok) {
+                backdrop.dataset.state = 'done';
+                importBtn.style.display = 'none';
+                closeBtn.title = 'Close';
+                this._showToast(`Imported ${file.name}`, 2500);
+            } else {
+                backdrop.dataset.state = 'refused';
+                importBtn.disabled = false;
+            }
+        });
+
+        document.body.appendChild(backdrop);
+        document.addEventListener('keydown', onKey, true);
     }
 
     /** Programmatically open the canvas (e.g. from a menu button). */
@@ -1345,6 +1435,17 @@ function _isConvexPolygon(vertices) {
     loadBtn.title = 'Open a scene you saved earlier.';
     loadBtn.style.cssText += 'border-color: rgba(80,140,255,0.4); color: rgba(160,200,255,0.9);';
     toolbar.appendChild(loadBtn);
+
+    // Import button: picks an STL file, then opens the Import window (orientation, size, and the reasons if the file is refused).
+    const importBtn = this._makeButton('📥 Import STL', () => {
+        const input = document.createElement('input');
+        input.type = 'file'; input.accept = '.stl';
+        input.addEventListener('change', () => { if (input.files && input.files[0]) this._openImportDialog(input.files[0]); });
+        input.click();
+    });
+    importBtn.title = 'Bring in a mesh from an STL file (a closed, solid model). If the file is refused, the window says why.';
+    importBtn.style.cssText += 'border-color: rgba(255,170,90,0.4); color: rgba(255,210,160,0.9);';
+    toolbar.appendChild(importBtn);
 
     const _exportBtn = this._makeButton('↗', () => this._toggleExportPanel(_exportBtn));
     _exportBtn.title = 'Export current scene (PNG · GLSL shader · JSON)';
@@ -5559,7 +5660,7 @@ function _isConvexPolygon(vertices) {
      * Called from: _setSelected(), _onGraphChange(), _updateGraphStatusLabel()
      */
     _updateDropdownAvailability() {
-        if (!this._xformSelect) return;
+        if (!this._xformDropdownPanel) return;
 
         const graph = this.stateStore.nodeGraph;
 
@@ -6113,9 +6214,8 @@ function _isConvexPolygon(vertices) {
         if (e.key === 'Escape' && this._open) {
             if (this._anchorPickMode) {
                 this.sceneManager.clearHighlight(this._anchorPickMode.hostNodeId);
-                this.sceneManager.hideEmbedRegion();
+                this.sceneManager.hideEmbedRegion(this._anchorPickMode.embedNodeId);
                 this._anchorPickMode = null;
-                this._embedRegionVisibleFor = null;
                 this._showToast('Anchor picking cancelled.', 1500);
             } else if (this._presentationMode) {
                 this._togglePresentationMode();

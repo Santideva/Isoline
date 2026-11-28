@@ -35,7 +35,7 @@
 // (always has a decimal point, non-finite values become 1e10).
 // ─────────────────────────────────────────────────────────────────────────────
 import { isIdentityTransform, applyForwardTransform3D, applyInverseTransform3D } from '../utils/transform3D.js';
-import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius, computeTotalArcLength, estimateDesiredMaskSampleCount } from '../utils/surfaceMask.js';
+import { decimateSamples, decimateOrderedPath, MAX_MASK_SAMPLES, maskHasContent, deriveEmbedFramesFromMask, computeMaskDomeRadius, computeTotalArcLength, estimateDesiredMaskSampleCount, maskToParentSpace } from '../utils/surfaceMask.js';
 import { NodeEvaluator } from '../graph/NodeEvaluator.js';
 import { buildAnchorEmbedChildAndRegion } from '../hseg/guestProjectionGeometry.js';
 import { buildMaskEmbedChildAndRegion } from '../hseg/maskGuestProjectionGeometry.js';
@@ -963,8 +963,8 @@ float ${fn}(vec3 p) {
       // (frozen, double-fold-prone) formula below still uses unchanged.
       const hsegTargetMask = useTilingHSEGForGLSL
         ? foldMaskSamplesForTiling(targetMask, tilingFoldFnForGLSL)
-        : targetMask;
-      const hsegMaskCacheKey = useTilingHSEGForGLSL ? `${maskCacheKey}:tileFold` : maskCacheKey;
+        : maskToParentSpace(targetMask, hostNode.transform);
+      const hsegMaskCacheKey = useTilingHSEGForGLSL ? `${maskCacheKey}:tileFold` : `${maskCacheKey}:parent`;
       const hsegMaskDistFnName = isLegacyMode
         ? null
         : this._maskDistanceGLSL(hostNode, hsegTargetMask, hsegMaskCacheKey);
@@ -1029,7 +1029,7 @@ float ${fn}(vec3 p) {
               : this._buildTilingFoldGLSL(hostNode)); // fallback if the IR pass failed — keep rendering rather than blank out
             hostFnNameForEmission = baseHostFnForTilingHSEG;
           } else {
-            const strokeEvaluator = buildStrokeReliefGeometryNode(realHostFn, targetMask, strokeParams, sourceDescriptor);
+            const strokeEvaluator = buildStrokeReliefGeometryNode(realHostFn, hsegTargetMask, strokeParams, sourceDescriptor);
             strokeIR = normalize(strokeEvaluator._hsegTree);
             analyzeDifferential(strokeIR);
             analyzeBounds(strokeIR);
@@ -1163,8 +1163,8 @@ ${tilingFoldGLSL ? tilingFoldGLSL : ''}
         // on the host-function side.
         const gMask = useLocalTilingSpaceMask
           ? foldMaskSamplesForTiling(gMaskRaw, tilingFoldFnForGLSL)
-          : gMaskRaw;
-        const hostTransform = useLocalTilingSpaceMask ? null : hostNode.transform;
+          : maskToParentSpace(gMaskRaw, hostNode.transform);
+        const hostTransform = null;   // either way the mask is now in the space the host function works in
 
         let maskFootprintRadius = 0;
         {
@@ -1626,6 +1626,11 @@ float ${fn}(vec3 q) {
     this.vecUniforms.set(samp, { size: 'texture', data: vol.data, width: vol.width, height: vol.height });
     decls._vols.set(key, fn);
     return fn;
+  }
+
+  /** Mask function for a PARENT-space query point (blend, morph, noise gates). Its own cache key keeps it apart from the local-space one the mapper gate uses. */
+  _maskFieldGLSLParent(hostNode, mask = hostNode.mask, key = hostNode.id) {
+    return this._maskFieldGLSL(hostNode, maskToParentSpace(mask, hostNode.transform), `${key}:parent`);
   }
 
   /** Bake a vec3 as a GLSL literal. */
@@ -2511,7 +2516,7 @@ float ${fn}(vec3 p) {
           const volFn = this._declareVolumeGLSL(asset.id, vol);
           return `// importedGeometry node ${node.id}: lookup in the baked distance volume (${vol.nx}x${vol.ny}x${vol.nz}, cell ${vol.cell})
 float ${fn}(vec3 p) {
-  return ${volFn}(p);
+  return ${volFn}(p) - ${this._f(0.6 * vol.cell)};   // preview only: a skin 0.6 lattice cells thicker, so a wall thinner than one cell never falls between lattice points (export, picking and the flat view use the exact mesh)
 }`;
         }
         // No volume yet: start (or continue) the bake in the background and draw the mesh's bounding box until it is
@@ -2797,7 +2802,7 @@ float ${fn}(vec2 p) {
         // rBlend's identical maskFrom treatment above.
         const maskFrom = p.maskFrom ?? 'none';
         const gateHostNode = maskFrom === 'sdfB' ? nodeB : maskFrom === 'sdfA' ? nodeA : null;
-        const maskFnName = gateHostNode ? this._maskFieldGLSL(gateHostNode) : null;
+        const maskFnName = gateHostNode ? this._maskFieldGLSLParent(gateHostNode) : null;
         const maskQueryArg = dim === 'vec3' ? 'p' : 'vec3(p, 0.0)';
 
         return `// morphBlend node ${node.id}
@@ -3131,7 +3136,7 @@ float ${fn}(${dim} p) {
 
         const useMaskFromInput = node.params.useMaskFromInput ?? 'no';
         const maskFnName = (useMaskFromInput === 'yes' && baseNode)
-          ? this._maskFieldGLSL(baseNode)
+          ? this._maskFieldGLSLParent(baseNode)
           : null;
 
         // frozenOffsetVal is ALWAYS added; the animated term uses
@@ -3464,7 +3469,7 @@ float ${fn}(${dim} p) {
     // treatment for these same four node types.
     const maskFrom = p.maskFrom ?? 'none';
     const gateHostNode = maskFrom === 'sdfB' ? nodeB : maskFrom === 'sdfA' ? nodeA : null;
-    const maskFnName = gateHostNode ? this._maskFieldGLSL(gateHostNode) : null;
+    const maskFnName = gateHostNode ? this._maskFieldGLSLParent(gateHostNode) : null;
     const maskQueryArg = dim === 'vec3' ? 'tp' : 'vec3(tp, 0.0)';
 
     return `// ${node.type} node ${node.id}
